@@ -17,6 +17,8 @@ from app.storage.object_storage import (
     LocalRagObjectStorage,
     OssRagObjectStorage,
     build_rag_object_storage,
+    download_storage_source,
+    resolve_local_storage_root,
 )
 from rag.kafka.worker import open_storage_source
 
@@ -91,6 +93,31 @@ def test_provider_switches_between_local_and_oss(monkeypatch, tmp_path):
     monkeypatch.setenv("EVIDENCE_STORAGE_PROVIDER", "unsupported")
     with pytest.raises(BusinessError, match="仅支持 local 或 oss"):
         build_rag_object_storage()
+
+
+def test_relative_local_storage_root_is_independent_of_process_cwd(monkeypatch, tmp_path):
+    """API 与 worker 使用不同工作目录时仍应解析到同一受控根目录。"""
+    project_root = tmp_path / "project"
+    worker_root = project_root / "ai-python"
+    worker_root.mkdir(parents=True)
+    monkeypatch.setattr("app.storage.object_storage.PROJECT_ROOT", project_root)
+    monkeypatch.setenv("EVIDENCE_UPLOAD_ROOT", "uploads/rag")
+
+    storage = LocalRagObjectStorage()
+    stored = storage.store_bytes(b"readiness notes", "notes.md", "7", "markdown")
+    monkeypatch.chdir(worker_root)
+    source_ref = StorageSourceRef(
+        storageType="local",
+        sourcePath=stored.source_path,
+        objectKey=stored.object_key,
+        filename="notes.md",
+        contentType="text/markdown",
+    )
+
+    opened = download_storage_source(source_ref, user_id="7")
+
+    assert resolve_local_storage_root() == (project_root / "uploads/rag").resolve()
+    assert opened.path.read_bytes() == b"readiness notes"
 
 
 def test_oss_key_is_user_scoped_and_stream_uploads(tmp_path):

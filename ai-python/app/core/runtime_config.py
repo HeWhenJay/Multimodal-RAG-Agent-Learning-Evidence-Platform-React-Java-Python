@@ -19,12 +19,24 @@ if str(AI_PYTHON_DIR) not in sys.path:
 
 DEFAULT_CONFIG_PATH = AI_PYTHON_DIR / "config" / "application.yml"
 LOCAL_CONFIG_PATH = AI_PYTHON_DIR / "config" / "application.local.yml"
+GPT_DEEPSEEK_CONFIG_PATH = AI_PYTHON_DIR / "config" / "gpt-deepseek.local.yml"
 PLACEHOLDER_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
 CONFIG_ENV_MAPPING: dict[tuple[str, ...], str] = {
     ("server", "host"): "AI_SERVICE_HOST",
     ("server", "port"): "AI_SERVICE_PORT",
     ("server", "reload"): "AI_SERVICE_RELOAD",
+    ("health", "readiness", "timeout-seconds"): "HEALTH_READINESS_TIMEOUT_SECONDS",
     ("llm", "io-max-workers"): "LLM_IO_MAX_WORKERS",
+    ("gpt-deepseek", "base-url"): "GPT_DEEPSEEK_BASE_URL",
+    ("gpt-deepseek", "api-key"): "GPT_DEEPSEEK_API_KEY",
+    ("gpt-deepseek", "credentials-file"): "GPT_DEEPSEEK_CREDENTIALS_FILE",
+    ("gpt-deepseek", "model"): "GPT_DEEPSEEK_MODEL",
+    ("gpt-deepseek", "reasoning-effort"): "GPT_DEEPSEEK_REASONING_EFFORT",
+    ("gpt-deepseek", "thinking-enabled"): "GPT_DEEPSEEK_THINKING_ENABLED",
+    ("gpt-deepseek", "fallback", "enabled"): "GPT_DEEPSEEK_FALLBACK_ENABLED",
+    ("gpt-deepseek", "fallback", "base-url"): "GPT_DEEPSEEK_FALLBACK_BASE_URL",
+    ("gpt-deepseek", "fallback", "api-key"): "GPT_DEEPSEEK_FALLBACK_API_KEY",
+    ("gpt-deepseek", "fallback", "model"): "GPT_DEEPSEEK_FALLBACK_MODEL",
     ("rag", "store-backend"): "RAG_STORE_BACKEND",
     ("rag", "store", "backend"): "RAG_STORE_BACKEND",
     ("rag", "database-url"): "RAG_DATABASE_URL",
@@ -168,6 +180,7 @@ CONFIG_ENV_MAPPING: dict[tuple[str, ...], str] = {
     ("database", "schema"): "RAG_DATABASE_SCHEMA",
     ("database", "migrations-enabled"): "AI_DATABASE_MIGRATIONS_ENABLED",
     ("auth", "database-url"): "AUTH_DATABASE_URL",
+    ("learning", "media-signing-secret"): "LEARNING_MEDIA_SIGNING_SECRET",
     ("logs", "enabled"): "EVIDENCE_LOGS_ENABLED",
     ("logs", "internal-token"): "EVIDENCE_INTERNAL_LOG_TOKEN",
     ("logs", "max-batch-size"): "EVIDENCE_LOGS_MAX_BATCH_SIZE",
@@ -365,9 +378,10 @@ def load_runtime_config(args: argparse.Namespace) -> None:
 
     # Windows 下 PyCharm 可能持有旧环境快照；从当前用户环境变量只读回退后，
     # 再让受监督 API 与 worker 统一继承，仍不把密钥写入配置文件或日志。
-    review_api_key = read_process_or_windows_user_environment("REVIEW_LLM_API_KEY")
-    if not review_api_key:
-        print("复习生成提示：未配置 REVIEW_LLM_API_KEY，复习资料生成请求将记录为 FAILED；配置后请重新生成。")
+    from app.core.gpt_deepseek_config import load_gpt_deepseek_settings
+
+    if not load_gpt_deepseek_settings().api_key:
+        print("模型调用提示：未配置 REVIEW_LLM_API_KEY 或 GPT/DeepSeek 集中密钥，相关模型请求将无法执行。")
 
     if loaded_paths:
         joined_paths = ", ".join(str(path) for path in loaded_paths)
@@ -378,7 +392,7 @@ def resolve_config_paths(args: argparse.Namespace) -> list[Path]:
     """计算本次启动需要加载的配置文件路径。"""
     paths: list[Path] = []
     if not args.skip_default_config:
-        paths.extend([DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH])
+        paths.extend([DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH, GPT_DEEPSEEK_CONFIG_PATH])
     paths.extend(resolve_config_path(path) for path in args.config)
     return paths
 
@@ -560,6 +574,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     port = read_port()
     reload_enabled = read_bool_env("AI_SERVICE_RELOAD", True)
     managed_processes = []
+    managed_worker_names: list[tuple[str, object]] = []
     if cron_enabled(args):
         # 延迟导入避免 worker 模块反向读取运行配置时形成循环依赖。
         from app.workers.supervisor import start_cron_process
@@ -567,30 +582,36 @@ def main(argv: Sequence[str] | None = None) -> None:
         cron_process = start_cron_process(worker_config_args(args))
         if cron_process is not None:
             managed_processes.append(cron_process)
+            managed_worker_names.append(("cron", cron_process))
     if kafka_enabled(args):
         from app.workers.supervisor import start_worker_process
 
         kafka_process = start_worker_process("app.workers.kafka_worker", worker_config_args(args))
         if kafka_process is not None:
             managed_processes.append(kafka_process)
+            managed_worker_names.append(("kafka", kafka_process))
     if agent_worker_enabled(args):
         from app.workers.supervisor import start_worker_process
 
         agent_process = start_worker_process("app.workers.agent_task_worker", worker_config_args(args))
         if agent_process is not None:
             managed_processes.append(agent_process)
+            managed_worker_names.append(("agent", agent_process))
     if rag_task_worker_enabled(args):
         from app.workers.supervisor import start_worker_process
 
         rag_task_process = start_worker_process("app.workers.rag_task_worker", worker_config_args(args))
         if rag_task_process is not None:
             managed_processes.append(rag_task_process)
+            managed_worker_names.append(("rag-task", rag_task_process))
     if review_task_worker_enabled():
         from app.workers.supervisor import start_worker_process
 
         review_task_process = start_worker_process("app.workers.review_task_worker", worker_config_args(args))
         if review_task_process is not None:
             managed_processes.append(review_task_process)
+            managed_worker_names.append(("review-task", review_task_process))
+    publish_managed_worker_pids(managed_worker_names)
     try:
         uvicorn.run(
             "app.main:app",
@@ -603,6 +624,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     finally:
         for process in reversed(managed_processes):
             process.stop()
+
+
+def publish_managed_worker_pids(managed_workers: Sequence[tuple[str, object]]) -> None:
+    """Expose supervised PIDs to the API child so readiness detects worker exits."""
+    entries: list[str] = []
+    for name, managed_worker in managed_workers:
+        process = getattr(managed_worker, "process", None)
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            entries.append(f"{name}={pid}")
+    os.environ["AI_MANAGED_WORKERS"] = ",".join(entries)
 
 
 def apply_runtime_mode_overrides(args: argparse.Namespace) -> None:

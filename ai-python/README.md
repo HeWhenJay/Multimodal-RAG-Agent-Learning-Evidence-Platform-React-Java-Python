@@ -25,6 +25,7 @@ dashscope:
 常用默认值：
 
 - `AI_SERVICE_PORT`：默认 `8090`，React 开发服务器默认代理到 `http://127.0.0.1:8090`
+- `HEALTH_READINESS_TIMEOUT_SECONDS`：生产就绪探针的单项超时，默认 `5` 秒；远程中间件链路可按实际握手耗时覆盖
 - `RAG_STORE_BACKEND`：默认 `pgvector`
 - `RAG_DATABASE_SCHEMA`：默认 `learning_evidence`
 - `RAG_VECTOR_DIMENSIONS`：默认 `1024`
@@ -40,12 +41,13 @@ dashscope:
 - `RAG_KAFKA_CONTROL_CONCURRENCY`：progress/result/promote/DLQ 控制消息 I/O 并发，默认 `16`（2n）
 - `RAG_OUTBOX_PUBLISH_CONCURRENCY`：Outbox Kafka/数据库 I/O 并发，默认 `16`（2n）；不同 topic/key 并行，同一 topic/key 按事件 ID 保序
 - `RAG_TASK_WORKER_CONCURRENCY`：查询与 local 索引耐久任务并发，CPU/内存阶段默认 `9`（n+1）
-- `RAG_REVIEW_SYNC_WORKERS`：入库后自动复习生成线程数，模型等待属于 I/O，默认 `16`（2n）；不会阻塞 RAG promote 终态回写
+- `RAG_REVIEW_SYNC_WORKERS`：旧部署兼容参数；RAG 入库已不再自动投递复习生成
 - `REVIEW_TASK_WORKER_CONCURRENCY`：复习生成耐久恢复并发，默认 `16`（2n）；从 PostgreSQL 原子领取排队任务和超过租约的 `GENERATING` 任务
 - `REVIEW_TASK_WORKER_STALE_SECONDS`：复习任务中断恢复阈值，默认 `1200` 秒；生成阶段持续更新进度时不会被重复领取
 - `AGENT_WORKER_CONCURRENCY`：不同 Agent 持久任务并发，模型与数据库等待属于 I/O，默认 `16`（2n）；同一任务仍由任务锁串行
-- `REVIEW_LLM_API_KEY`：复习摘要、知识单元发现和卡片生成使用的本机中转密钥；缺失时返回可诊断失败，不生成本地伪内容
-- `DEEPSEEK_API_KEY`：可选的复习降级密钥；Cockpit 按长等待方案完成 Terra 重试后仍失败时才直连 DeepSeek
+- `GPT_DEEPSEEK_CREDENTIALS_FILE`：GPT/DeepSeek 集中凭据文件，默认配置可直接引用本机 `key.txt`，不会把密钥复制进仓库
+- `GPT_DEEPSEEK_MODEL` / `GPT_DEEPSEEK_REASONING_EFFORT`：集中首选模型与思考强度，默认 `gpt-5.6-terra` / `medium`
+- 非中文授课视频会在复习生成图中先经过 `review.translation` 节点；翻译只生成中文工作副本，原始 `evidenceId`、字幕与视频时间定位保持不变
 - `REVIEW_COCKPIT_REQUEST_RETRIES`：项目在 DeepSeek 降级前重新请求 Cockpit 的次数，默认 `1`
 - `REVIEW_EXTRACTION_TIMEOUT_SECONDS`：单次 Cockpit 客户端等待窗口，默认 `615` 秒
 - `REVIEW_GENERATION_MAX_ATTEMPTS`：Actor 卡片质量尝试上限，默认 `8`，安全范围 `1-20`
@@ -81,7 +83,7 @@ PyCharm 配置（`<PROJECT_ROOT>` 指仓库根目录，目录名不参与程序�
 - Working directory：`<PROJECT_ROOT>\ai-python`
 - Python interpreter：`C:\Users\WhenJayHe\miniforge3\envs\learning-evidence-rag\python.exe`
 
-如需直接运行 `ai-python/app/main.py`，当前也已支持，效果等同于调用 `run.py`。启动后访问 `http://127.0.0.1:8090/health` 检查服务状态。
+如需直接运行 `ai-python/app/main.py`，当前也已支持，效果等同于调用 `run.py`。启动后访问 `http://127.0.0.1:8090/health/live` 检查进程存活，访问 `http://127.0.0.1:8090/health/ready` 检查数据库、已配置的 Redis/Kafka 与受监督 Worker；`/health` 保留为兼容存活接口。
 
 默认会加载：
 
@@ -144,7 +146,7 @@ python run.py
 
 ### Python cron 与耐久 worker
 
-`run.py` 在 API 进程外监督耐久 worker。默认配置会启动 Agent、RAG 任务 worker 和复习生成恢复 worker；启用 Kafka 后会同时启动 Outbox cron 与 Kafka 状态消费 worker。复习恢复 worker 每 2 秒从 PostgreSQL 原子领取 `review.queued` 或超过 20 分钟未更新的 `GENERATING` 资料，默认最多并发处理 16 份。Web 进程重启后，已持久化的复习任务会继续生成；旧活动卡片只在新候选成功发布后替换。
+`run.py` 在 API 进程外监督耐久 worker。默认配置会启动 Agent、RAG 任务 worker 和复习生成恢复 worker；启用 Kafka 后会同时启动 Outbox cron 与 Kafka 状态消费 worker。复习恢复 worker只处理用户已从学习模块确认进入复习后又主动发起的生成任务，并恢复超过 20 分钟未更新的 `GENERATING` 资料；RAG 入库本身不会创建此类任务。Web 进程重启后，已持久化的复习任务会继续生成；旧活动卡片只在新候选成功发布后替换。
 
 `RAG_VIDEO_PARALLEL_WORKERS=9` 只表示单条视频内部的媒体分段解析线程数，视频解码和解析属于 CPU/内存阶段。
 完整 Kafka 本地配置下，`start.ps1` 会启动 FastAPI、cron、Kafka、Agent、RAG durable worker 和复习恢复 worker；Kafka 索引默认可并发处理 9 份不同资料。
@@ -210,7 +212,8 @@ conda run -n learning-evidence-rag python -B ai-python/rag/evaluation/run_ragas_
 
 ## 接口
 
-- `GET /health`
+- `GET /health`、`GET /health/live`：兼容/进程存活探针，不访问外部依赖。
+- `GET /health/ready`：生产就绪探针；必要依赖或受监督 Worker 异常时返回 HTTP `503`，响应不包含连接串和底层异常。
 - `/api/auth/*`：登录、当前用户和退出登录。
 - `/api/page-data/*`：工作台和系统设置。
 - `/api/logs/*`：事件、错误和概览。

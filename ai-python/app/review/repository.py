@@ -11,6 +11,7 @@ import os
 import re
 from typing import Any, Protocol
 
+from app.core.result import BusinessError
 from app.schemas.rag import Evidence
 from prompts.review import REVIEW_CARD_PROMPT_VERSION
 from rag.core.source_references import public_http_source
@@ -91,6 +92,8 @@ class ReviewCardDraft:
     evidence_refs_json: str
     fsrs_card_json: str
     due_at: datetime
+    quality_status: str = "PASSED"
+    quality_feedback: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,8 @@ class ReviewCardRecord:
     material_summary: str | None = None
     folder_id: int | None = None
     folder_name: str | None = None
+    quality_status: str = "PASSED"
+    quality_feedback: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -166,6 +171,12 @@ class ReviewTransaction(Protocol):
     def list_active_cards_for_material(self, material_id: int, user_id: str) -> list[ReviewCardRecord]: ...
 
     def append_review_cards(
+        self,
+        material: MaterialSourceRecord,
+        cards: list[ReviewCardDraft],
+    ) -> list[ReviewCardRecord]: ...
+
+    def publish_learning_cards(
         self,
         material: MaterialSourceRecord,
         cards: list[ReviewCardDraft],
@@ -263,6 +274,8 @@ class ReviewTransaction(Protocol):
 
     def list_all_active_cards(self, user_id: str) -> list[ReviewCardRecord]: ...
 
+    def list_pending_review_cards(self, user_id: str) -> list[ReviewCardRecord]: ...
+
     def find_review_material(self, material_id: int, user_id: str) -> ReviewMaterialRecord | None: ...
 
     def is_material_excluded(self, material_id: int, user_id: str) -> bool: ...
@@ -335,6 +348,8 @@ class ReviewTransaction(Protocol):
         hint: str | None,
         evidence_refs_json: str | None = None,
     ) -> ReviewCardRecord | None: ...
+
+    def accept_card_quality(self, card_id: int, user_id: str) -> ReviewCardRecord | None: ...
 
     def save_grade(
         self,
@@ -619,15 +634,18 @@ class DatabaseReviewTransaction:
                     INSERT INTO {schema}.learning_review_card (
                         review_material_id, material_id, user_id, source_key,
                         question, answer, hint, evidence_refs, fsrs_card_json,
-                        due_at, retrievability, review_count, lapse_count, active
+                        due_at, retrievability, review_count, lapse_count, active,
+                        quality_status, quality_feedback
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE, %s, %s::jsonb)
                     ON CONFLICT (material_id, source_key) DO UPDATE SET
                         review_material_id = EXCLUDED.review_material_id,
                         question = EXCLUDED.question,
                         answer = EXCLUDED.answer,
                         hint = EXCLUDED.hint,
                         evidence_refs = EXCLUDED.evidence_refs,
+                        quality_status = EXCLUDED.quality_status,
+                        quality_feedback = EXCLUDED.quality_feedback,
                         active = TRUE,
                         updated_at = CURRENT_TIMESTAMP
                     RETURNING id
@@ -644,6 +662,8 @@ class DatabaseReviewTransaction:
                     card.evidence_refs_json,
                     card.fsrs_card_json,
                     card.due_at,
+                    card.quality_status,
+                    json.dumps(list(card.quality_feedback), ensure_ascii=False, separators=(",", ":")),
                 ),
             )
             inserted = self._cursor.fetchone()
@@ -790,9 +810,10 @@ class DatabaseReviewTransaction:
                     INSERT INTO {schema}.learning_review_card (
                         review_material_id, material_id, user_id, source_key,
                         question, answer, hint, evidence_refs, fsrs_card_json,
-                        due_at, retrievability, review_count, lapse_count, active
+                        due_at, retrievability, review_count, lapse_count, active,
+                        quality_status, quality_feedback
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE, %s, %s::jsonb)
                     RETURNING id
                     """
                 ),
@@ -807,6 +828,8 @@ class DatabaseReviewTransaction:
                     card.evidence_refs_json,
                     card.fsrs_card_json,
                     card.due_at,
+                    card.quality_status,
+                    json.dumps(list(card.quality_feedback), ensure_ascii=False, separators=(",", ":")),
                 ),
             )
             inserted_ids.append(int(self._cursor.fetchone()["id"]))
@@ -865,7 +888,7 @@ class DatabaseReviewTransaction:
             return []
         if int(current.get("index_request_version") or 0) != material.index_request_version:
             raise RuntimeError("追加复习卡片时资料索引版本已变化，请重新查找遗漏知识点")
-        if current.get("review_status") != "GENERATED":
+        if current.get("review_status") not in {"GENERATED", "NEEDS_REVIEW"}:
             raise RuntimeError("只有已成功生成的复习资料才能追加遗漏知识点")
         review_material_id = int(current["review_material_id"])
         self._cursor.execute(
@@ -958,6 +981,127 @@ class DatabaseReviewTransaction:
             (inserted_ids, material.user_id, material.user_id),
         )
         return [self._to_card(row) for row in self._cursor.fetchall()]
+
+    def publish_learning_cards(
+        self,
+        material: MaterialSourceRecord,
+        cards: list[ReviewCardDraft],
+    ) -> list[ReviewCardRecord]:
+        """为学习模块创建或更新复习资料后只追加卡片，绝不替换既有卡片。"""
+        if not cards:
+            return []
+        self._cursor.execute(
+            self._statement(
+                """
+                SELECT lm.index_request_version,
+                       (
+                           SELECT review_material.status
+                           FROM {schema}.learning_review_material review_material
+                           WHERE review_material.material_id = lm.id
+                             AND review_material.user_id = lm.user_id
+                       ) AS review_status,
+                       EXISTS (
+                           SELECT 1
+                           FROM {schema}.learning_review_material_exclusion excluded_material
+                           WHERE excluded_material.material_id = lm.id
+                             AND excluded_material.user_id = lm.user_id
+                       ) AS review_excluded
+                FROM {schema}.learning_material lm
+                WHERE lm.id = %s AND lm.user_id = %s
+                FOR UPDATE OF lm
+                """
+            ),
+            (material.id, material.user_id),
+        )
+        current = self._cursor.fetchone()
+        if current is None:
+            raise RuntimeError("确认学习卡片时资料已不存在")
+        if bool(current.get("review_excluded")):
+            return []
+        if int(current.get("index_request_version") or 0) != material.index_request_version:
+            raise RuntimeError("确认学习卡片时资料索引版本已变化")
+        if str(current.get("review_status") or "") == "GENERATING":
+            raise BusinessError("该资料的复习卡片正在生成，请稍后再确认新的知识点")
+        self._cursor.execute(
+            self._statement(
+                """
+                INSERT INTO {schema}.learning_review_material AS current_review (
+                    material_id, user_id, index_request_version, is_learning_content,
+                    category, summary, status, reason, extractor, card_count, generated_at
+                )
+                VALUES (%s, %s, %s, TRUE, %s, %s, 'GENERATED', %s, %s, 0, CURRENT_TIMESTAMP)
+                ON CONFLICT (material_id) DO UPDATE SET
+                    user_id = EXCLUDED.user_id,
+                    index_request_version = EXCLUDED.index_request_version,
+                    is_learning_content = TRUE,
+                    category = EXCLUDED.category,
+                    summary = COALESCE(current_review.summary, EXCLUDED.summary),
+                    status = CASE
+                        WHEN current_review.status = 'NEEDS_REVIEW' THEN 'NEEDS_REVIEW'
+                        ELSE 'GENERATED'
+                    END,
+                    reason = EXCLUDED.reason,
+                    extractor = COALESCE(current_review.extractor, EXCLUDED.extractor),
+                    generated_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE current_review.index_request_version <= EXCLUDED.index_request_version
+                  AND current_review.status <> 'GENERATING'
+                RETURNING id
+                """
+            ),
+            (
+                material.id,
+                material.user_id,
+                material.index_request_version,
+                "学习模块已选知识点",
+                material.document_summary,
+                "用户在学习模块预览并确认加入复习",
+                "learning-selection:v1",
+            ),
+        )
+        review_material_row = self._cursor.fetchone()
+        if review_material_row is None:
+            raise RuntimeError("确认学习卡片时检测到索引版本冲突")
+        review_material_id = int(review_material_row["id"])
+        for card in cards:
+            self._cursor.execute(
+                self._statement(
+                    """
+                    UPDATE {schema}.learning_review_card existing
+                    SET review_material_id = %s,
+                        user_id = %s,
+                        question = %s,
+                        answer = %s,
+                        hint = %s,
+                        evidence_refs = %s::jsonb,
+                        active = TRUE,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE existing.material_id = %s
+                      AND existing.user_id = %s
+                      AND existing.source_key = %s
+                      AND existing.active = FALSE
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {schema}.learning_review_card_exclusion excluded
+                          WHERE excluded.material_id = existing.material_id
+                            AND excluded.user_id = existing.user_id
+                            AND excluded.source_key = existing.source_key
+                      )
+                    """
+                ),
+                (
+                    review_material_id,
+                    material.user_id,
+                    card.question,
+                    card.answer,
+                    card.hint,
+                    card.evidence_refs_json,
+                    material.id,
+                    material.user_id,
+                    card.source_key,
+                ),
+            )
+        return self.append_review_cards(material, cards)
 
     def save_generation_progress(
         self,
@@ -1071,6 +1215,19 @@ class DatabaseReviewTransaction:
             if current is not None:
                 return current
             raise RuntimeError("保存复习卡片时资料索引版本已变化")
+        self._cursor.execute(
+            self._statement(
+                """
+                SELECT source_key
+                FROM {schema}.learning_review_card_exclusion
+                WHERE material_id = %s AND user_id = %s
+                """
+            ),
+            (material.id, material.user_id),
+        )
+        excluded_source_keys = {str(row["source_key"]) for row in self._cursor.fetchall()}
+        publishable_cards = [card for card in cards if card.source_key not in excluded_source_keys]
+        preserve_current_metadata = status in {"FAILED", "NEEDS_REVIEW"} and not publishable_cards
         generation_progress = merge_generation_progress(
             current_material.get("generation_progress"),
             generation_progress_event,
@@ -1088,20 +1245,17 @@ class DatabaseReviewTransaction:
                     user_id = EXCLUDED.user_id,
                     index_request_version = EXCLUDED.index_request_version,
                     is_learning_content = CASE
-                        WHEN EXCLUDED.status IN ('FAILED', 'NEEDS_REVIEW')
-                             AND current_review.card_count > 0
+                        WHEN %s AND current_review.card_count > 0
                         THEN current_review.is_learning_content
                         ELSE EXCLUDED.is_learning_content
                     END,
                     category = CASE
-                        WHEN EXCLUDED.status IN ('FAILED', 'NEEDS_REVIEW')
-                             AND current_review.card_count > 0
+                        WHEN %s AND current_review.card_count > 0
                         THEN current_review.category
                         ELSE EXCLUDED.category
                     END,
                     summary = CASE
-                        WHEN EXCLUDED.status IN ('FAILED', 'NEEDS_REVIEW')
-                             AND current_review.card_count > 0
+                        WHEN %s AND current_review.card_count > 0
                         THEN current_review.summary
                         ELSE EXCLUDED.summary
                     END,
@@ -1130,6 +1284,9 @@ class DatabaseReviewTransaction:
                 max(0, int(generation_attempts)),
                 json.dumps(list(quality_feedback), ensure_ascii=False, separators=(",", ":")),
                 json.dumps(generation_progress, ensure_ascii=False, separators=(",", ":")),
+                preserve_current_metadata,
+                preserve_current_metadata,
+                preserve_current_metadata,
             ),
         )
         inserted_row = self._cursor.fetchone()
@@ -1140,18 +1297,7 @@ class DatabaseReviewTransaction:
                 return current
             raise RuntimeError("保存复习资料分类时检测到索引版本冲突")
         review_material_id = int(inserted_row["id"])
-        if status in {"GENERATED", "SKIPPED"}:
-            self._cursor.execute(
-                self._statement(
-                    """
-                    SELECT source_key
-                    FROM {schema}.learning_review_card_exclusion
-                    WHERE material_id = %s AND user_id = %s
-                    """
-                ),
-                (material.id, material.user_id),
-            )
-            excluded_source_keys = {str(row["source_key"]) for row in self._cursor.fetchall()}
+        if status in {"GENERATED", "SKIPPED"} or publishable_cards:
             self._cursor.execute(
                 self._statement(
                     """
@@ -1164,26 +1310,27 @@ class DatabaseReviewTransaction:
                 ),
                 (material.id, material.user_id),
             )
-            for card in cards:
-                if card.source_key in excluded_source_keys:
-                    continue
+            for card in publishable_cards:
                 self._cursor.execute(
                     self._statement(
                         """
                         INSERT INTO {schema}.learning_review_card (
-                            review_material_id, material_id, user_id, source_key,
-                            question, answer, hint, evidence_refs, fsrs_card_json,
-                            due_at, retrievability, review_count, lapse_count, active
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE)
-                        ON CONFLICT (material_id, source_key) DO UPDATE SET
+                        review_material_id, material_id, user_id, source_key,
+                        question, answer, hint, evidence_refs, fsrs_card_json,
+                        due_at, retrievability, review_count, lapse_count, active,
+                        quality_status, quality_feedback
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 0, 0, 0, TRUE, %s, %s::jsonb)
+                    ON CONFLICT (material_id, source_key) DO UPDATE SET
                             review_material_id = EXCLUDED.review_material_id,
                             user_id = EXCLUDED.user_id,
                             question = EXCLUDED.question,
                             answer = EXCLUDED.answer,
-                            hint = EXCLUDED.hint,
-                            evidence_refs = EXCLUDED.evidence_refs,
-                            active = TRUE,
+                        hint = EXCLUDED.hint,
+                        evidence_refs = EXCLUDED.evidence_refs,
+                        quality_status = EXCLUDED.quality_status,
+                        quality_feedback = EXCLUDED.quality_feedback,
+                        active = TRUE,
                             updated_at = CURRENT_TIMESTAMP
                         """
                     ),
@@ -1198,6 +1345,8 @@ class DatabaseReviewTransaction:
                         card.evidence_refs_json,
                         card.fsrs_card_json,
                         card.due_at,
+                        card.quality_status,
+                        json.dumps(list(card.quality_feedback), ensure_ascii=False, separators=(",", ":")),
                     ),
                 )
         self._cursor.execute(
@@ -1214,6 +1363,29 @@ class DatabaseReviewTransaction:
             ),
             (material.id, material.user_id, review_material_id),
         )
+        if status == "NEEDS_REVIEW" and cards:
+            self._cursor.execute(
+                self._statement(
+                    """
+                    UPDATE {schema}.learning_review_material rm
+                    SET status = 'GENERATED',
+                        reason = '待确认候选已处理或排除，其他卡片已发布',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE rm.id = %s
+                      AND rm.status = 'NEEDS_REVIEW'
+                      AND rm.card_count > 0
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {schema}.learning_review_card pending
+                          WHERE pending.material_id = rm.material_id
+                            AND pending.user_id = rm.user_id
+                            AND pending.active = TRUE
+                            AND pending.quality_status = 'NEEDS_REVIEW'
+                      )
+                    """
+                ),
+                (review_material_id,),
+            )
         record = self._find_review_material(material.id, material.user_id)
         if record is None:
             raise RuntimeError("保存复习资料分类后无法读取结果")
@@ -1255,6 +1427,19 @@ class DatabaseReviewTransaction:
         card_count = int((self._cursor.fetchone() or {}).get("card_count") or 0)
         if card_count <= 0:
             return None
+        self._cursor.execute(
+            self._statement(
+                """
+                UPDATE {schema}.learning_review_card
+                SET quality_status = 'ACCEPTED',
+                    quality_feedback = '[]'::jsonb,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE material_id = %s AND user_id = %s
+                  AND active = TRUE AND quality_status = 'NEEDS_REVIEW'
+                """
+            ),
+            (material.id, material.user_id),
+        )
         progress = merge_generation_progress(current.get("generation_progress"), event)
         self._cursor.execute(
             self._statement(
@@ -1280,7 +1465,7 @@ class DatabaseReviewTransaction:
         return self._find_review_material(material.id, material.user_id)
 
     def list_review_materials(self, user_id: str, limit: int = 100) -> list[ReviewMaterialRecord]:
-        """先读取未归档资料，再按资料 ID 批量读取复习状态，避免资料列表多表联查。"""
+        """只读取已进入复习域且未归档的资料，再批量加载其复习状态。"""
         self._cursor.execute(
             self._statement(
                 """
@@ -1292,6 +1477,12 @@ class DatabaseReviewTransaction:
                        lm.updated_at AS material_updated_at
                 FROM {schema}.learning_material lm
                 WHERE lm.user_id = %s
+                  AND EXISTS (
+                      SELECT 1
+                      FROM {schema}.learning_review_material review_material
+                      WHERE review_material.material_id = lm.id
+                        AND review_material.user_id = lm.user_id
+                  )
                   AND NOT EXISTS (
                       SELECT 1
                       FROM {schema}.learning_review_material_exclusion excluded_material
@@ -1661,6 +1852,7 @@ class DatabaseReviewTransaction:
                   AND c.user_id = %s
                   AND lm.user_id = %s
                   AND c.active = TRUE
+                  AND rm.status = 'GENERATED'
                 ORDER BY review_folder_material.display_order ASC NULLS LAST, c.material_id ASC, c.id ASC
                 """
             ),
@@ -1676,9 +1868,26 @@ class DatabaseReviewTransaction:
                 WHERE c.user_id = %s
                   AND lm.user_id = %s
                   AND c.active = TRUE
+                  AND rm.status = 'GENERATED'
                 ORDER BY folder_material.folder_id ASC NULLS FIRST,
                          c.material_id ASC,
                          c.id ASC
+                """
+            ),
+            (user_id, user_id),
+        )
+        return [self._to_card(row) for row in self._cursor.fetchall()]
+
+    def list_pending_review_cards(self, user_id: str) -> list[ReviewCardRecord]:
+        """读取需要用户逐张保留或重新生成的模型候选。"""
+        self._cursor.execute(
+            self._card_select(
+                """
+                WHERE c.user_id = %s
+                  AND lm.user_id = %s
+                  AND c.active = TRUE
+                  AND c.quality_status = 'NEEDS_REVIEW'
+                ORDER BY c.material_id ASC, c.id ASC
                 """
             ),
             (user_id, user_id),
@@ -1828,6 +2037,7 @@ class DatabaseReviewTransaction:
             ),
             (material_id, user_id, int(card["review_material_id"]), user_id),
         )
+        self._finish_material_quality_review(material_id, user_id)
         return material_id
 
     def get_or_create_settings(
@@ -2234,6 +2444,8 @@ class DatabaseReviewTransaction:
                     answer = %s,
                     hint = %s,
                     evidence_refs = COALESCE(%s::jsonb, c.evidence_refs),
+                    quality_status = 'ACCEPTED',
+                    quality_feedback = '[]'::jsonb,
                     source_key = CASE
                         WHEN c.source_key LIKE 'manual:%%' OR c.source_key LIKE 'custom:%%' THEN c.source_key
                         ELSE 'custom:' || c.id::TEXT
@@ -2251,7 +2463,82 @@ class DatabaseReviewTransaction:
         )
         if self._cursor.rowcount != 1:
             return None
+        self._finish_material_quality_review_for_card(card_id, user_id)
         return self.find_card(card_id, user_id)
+
+    def accept_card_quality(self, card_id: int, user_id: str) -> ReviewCardRecord | None:
+        """保存用户的单卡保留决定，并在全部处理后发布整份资料。"""
+        self._cursor.execute(
+            self._statement(
+                """
+                UPDATE {schema}.learning_review_card c
+                SET quality_status = 'ACCEPTED',
+                    quality_feedback = '[]'::jsonb,
+                    updated_at = CURRENT_TIMESTAMP
+                FROM {schema}.learning_material lm
+                WHERE c.id = %s
+                  AND c.user_id = %s
+                  AND c.active = TRUE
+                  AND c.quality_status = 'NEEDS_REVIEW'
+                  AND lm.id = c.material_id
+                  AND lm.user_id = %s
+                """
+            ),
+            (card_id, user_id, user_id),
+        )
+        if self._cursor.rowcount != 1:
+            return None
+        self._finish_material_quality_review_for_card(card_id, user_id)
+        return self.find_card(card_id, user_id)
+
+    def _finish_material_quality_review_for_card(self, card_id: int, user_id: str) -> None:
+        self._cursor.execute(
+            self._statement(
+                "SELECT material_id FROM {schema}.learning_review_card WHERE id = %s AND user_id = %s"
+            ),
+            (card_id, user_id),
+        )
+        row = self._cursor.fetchone()
+        if row is not None:
+            self._finish_material_quality_review(int(row["material_id"]), user_id)
+
+    def _finish_material_quality_review(self, material_id: int, user_id: str) -> None:
+        """最后一张待确认卡处理完成后，让已保存卡片进入正常复习队列。"""
+        self._cursor.execute(
+            self._statement(
+                """
+                SELECT id
+                FROM {schema}.learning_review_material
+                WHERE material_id = %s AND user_id = %s
+                FOR UPDATE
+                """
+            ),
+            (material_id, user_id),
+        )
+        if self._cursor.fetchone() is None:
+            return
+        self._cursor.execute(
+            self._statement(
+                """
+                UPDATE {schema}.learning_review_material rm
+                SET status = 'GENERATED',
+                    reason = '用户已完成全部卡片质量决定',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE rm.material_id = %s
+                  AND rm.user_id = %s
+                  AND rm.status = 'NEEDS_REVIEW'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {schema}.learning_review_card pending
+                      WHERE pending.material_id = rm.material_id
+                        AND pending.user_id = rm.user_id
+                        AND pending.active = TRUE
+                        AND pending.quality_status = 'NEEDS_REVIEW'
+                  )
+                """
+            ),
+            (material_id, user_id),
+        )
 
     def save_grade(
         self,
@@ -2382,6 +2669,7 @@ class DatabaseReviewTransaction:
             current_version = int(base.get("index_request_version") or 0)
             synced_version = int(review["synced_index_request_version"]) if review and review.get("synced_index_request_version") is not None else None
             is_current = review is not None and synced_version == current_version
+            material_failed = str(base.get("material_status") or "").upper() == "FAILED"
             merged_rows.append(
                 {
                     "material_id": material_id,
@@ -2392,12 +2680,21 @@ class DatabaseReviewTransaction:
                     "synced_index_request_version": synced_version,
                     "is_learning_content": review.get("is_learning_content") if is_current and review else None,
                     "category": review.get("category") if is_current and review else None,
-                    "review_status": str(review.get("review_status") or "PENDING") if is_current and review else "PENDING",
+                    "review_status": (
+                        "FAILED" if material_failed else
+                        str(review.get("review_status") or "PENDING") if is_current and review else
+                        "PENDING"
+                    ),
                     "reason": (
+                        "学习资料索引失败，请先修复或重建索引" if material_failed else
                         review.get("reason") if is_current and review else
                         "资料内容已更新，等待生成当前索引版本的复习卡片" if review else None
                     ),
-                    "card_count": int(review.get("card_count") or 0) if is_current and review and review.get("review_status") == "GENERATED" else 0,
+                    "card_count": (
+                        int(review.get("card_count") or 0)
+                        if is_current and review and review.get("review_status") in {"GENERATED", "NEEDS_REVIEW"}
+                        else 0
+                    ),
                     "extractor": review.get("extractor") if review else None,
                     "material_summary": review.get("material_summary") if is_current and review else None,
                     "folder_id": folder_id,
@@ -2429,11 +2726,15 @@ class DatabaseReviewTransaction:
                     ELSE NULL
                 END AS category,
                 CASE
+                    WHEN lm.status = 'FAILED'
+                        THEN 'FAILED'
                     WHEN rm.index_request_version = lm.index_request_version
                         THEN COALESCE(rm.status, 'PENDING')
                     ELSE 'PENDING'
                 END AS review_status,
                 CASE
+                    WHEN lm.status = 'FAILED'
+                        THEN '学习资料索引失败，请先修复或重建索引'
                     WHEN rm.index_request_version = lm.index_request_version
                         THEN rm.reason
                     WHEN rm.material_id IS NOT NULL
@@ -2442,7 +2743,7 @@ class DatabaseReviewTransaction:
                 END AS reason,
                 CASE
                     WHEN rm.index_request_version = lm.index_request_version
-                         AND rm.status = 'GENERATED'
+                         AND rm.status IN ('GENERATED', 'NEEDS_REVIEW')
                         THEN COALESCE(rm.card_count, 0)
                     ELSE 0
                 END AS card_count,
@@ -2541,7 +2842,7 @@ class DatabaseReviewTransaction:
             JOIN {{schema}}.learning_review_material rm
               ON rm.material_id = c.material_id
              AND rm.user_id = c.user_id
-             AND rm.status = 'GENERATED'
+             AND rm.status IN ('GENERATED', 'NEEDS_REVIEW')
              AND rm.index_request_version = lm.index_request_version
             LEFT JOIN {{schema}}.learning_review_folder_material folder_material
               ON folder_material.material_id = c.material_id
@@ -2640,6 +2941,14 @@ class DatabaseReviewTransaction:
     @staticmethod
     def _to_card(row: dict[str, Any]) -> ReviewCardRecord:
         """把卡片行转换为业务记录。"""
+        raw_quality_feedback = row.get("quality_feedback") or []
+        if isinstance(raw_quality_feedback, str):
+            try:
+                raw_quality_feedback = json.loads(raw_quality_feedback)
+            except (TypeError, ValueError):
+                raw_quality_feedback = []
+        if not isinstance(raw_quality_feedback, list):
+            raw_quality_feedback = []
         return ReviewCardRecord(
             id=int(row["id"]),
             material_id=int(row["material_id"]),
@@ -2662,6 +2971,10 @@ class DatabaseReviewTransaction:
             material_summary=row.get("material_summary"),
             folder_id=(int(row["folder_id"]) if row.get("folder_id") is not None else None),
             folder_name=row.get("folder_name"),
+            quality_status=str(row.get("quality_status") or "PASSED"),
+            quality_feedback=tuple(
+                str(item) for item in raw_quality_feedback if str(item).strip()
+            ),
         )
 
     @staticmethod

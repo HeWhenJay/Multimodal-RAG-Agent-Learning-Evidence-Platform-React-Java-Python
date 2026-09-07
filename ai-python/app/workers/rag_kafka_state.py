@@ -2,16 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-import logging
 from typing import Any, Protocol
 
 from app.repositories.rag_job import RagJobRepository
 from app.schemas.kafka import KafkaEnvelope
-from app.workers.review_sync_dispatcher import ReviewSyncDispatcher
-
-
-logger = logging.getLogger(__name__)
 
 
 class RagKafkaStateRepository(Protocol):
@@ -33,13 +27,12 @@ class RagKafkaStateWriter:
         self,
         repository: RagKafkaStateRepository | None = None,
         *,
-        review_sync: Callable[[int], Any] | None = None,
-        review_dispatcher: ReviewSyncDispatcher | None = None,
+        review_sync: Any | None = None,
+        review_dispatcher: Any | None = None,
     ) -> None:
         self.repository = repository or RagJobRepository()
-        self.review_dispatcher = review_dispatcher or (
-            ReviewSyncDispatcher(review_sync) if review_sync is not None else None
-        )
+        # 兼容旧构造参数，但 RAG 终态只负责资料入库，不再触发任何复习副作用。
+        _ = review_sync, review_dispatcher
 
     def handle_progress(self, envelope: KafkaEnvelope) -> bool:
         """消费并去重用户可见的索引进度。"""
@@ -50,19 +43,8 @@ class RagKafkaStateWriter:
         return self.repository.consume_index_result(envelope)
 
     def handle_promote_result(self, envelope: KafkaEnvelope) -> bool:
-        """先消费 promote 终态，再异步衔接资料复习生成。"""
-        persisted = self.repository.consume_promote_result(envelope)
-        payload = envelope.payload or {}
-        if self.review_dispatcher is not None and str(payload.get("status") or "") == "SUCCEEDED":
-            try:
-                material_id = int(payload.get("materialId"))
-                self.review_dispatcher.submit(material_id)
-            except (TypeError, ValueError):
-                logger.warning("RAG 提升成功事件缺少合法 materialId，已跳过复习生成")
-            except Exception:
-                # 调度失败也不能回滚或阻断已经可检索的资料。
-                logger.exception("RAG 入库后复习生成任务提交失败，materialId=%s", payload.get("materialId"))
-        return persisted
+        """消费 promote 终态；知识点由学习模块读取，复习必须由用户确认。"""
+        return self.repository.consume_promote_result(envelope)
 
     def handle_dlq(self, envelope: KafkaEnvelope) -> bool:
         """消费死信摘要并将 active job 收敛为终态失败。"""

@@ -1235,6 +1235,83 @@
   border-top: 1px solid #e8ecf1;
 }
 
+.review-pending-quality {
+  margin-bottom: 18px;
+  padding: 16px;
+  background: #fffdf7;
+  border: 1px solid #f2cc79;
+  border-radius: 6px;
+}
+
+.review-pending-quality > header,
+.review-pending-quality > header > div,
+.review-pending-quality-card footer {
+  display: flex;
+  align-items: center;
+}
+
+.review-pending-quality > header {
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.review-pending-quality > header > div { gap: 10px; }
+.review-pending-quality > header svg { flex: 0 0 auto; color: #a15c07; }
+.review-pending-quality h3 { margin: 0; color: #2f3640; font-size: 15px; }
+.review-pending-quality p { margin: 3px 0 0; color: #667085; font-size: 12px; line-height: 1.5; }
+.review-pending-quality > header > span { flex: 0 0 auto; color: #8a4b05; font-size: 12px; font-weight: 700; }
+
+.review-pending-quality-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 12px;
+}
+
+.review-pending-quality-card {
+  min-width: 0;
+  padding: 14px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-left: 3px solid #d9901a;
+  border-radius: 6px;
+}
+
+.review-pending-quality-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  color: #667085;
+  font-size: 11px;
+}
+
+.review-pending-quality-meta strong { min-width: 0; overflow: hidden; color: #344054; text-overflow: ellipsis; white-space: nowrap; }
+.review-pending-quality-meta span { flex: 0 0 auto; color: #a15c07; font-weight: 700; }
+
+.review-pending-quality-feedback {
+  display: grid;
+  gap: 4px;
+  margin-top: 12px;
+  padding: 10px;
+  color: #7a4a0b;
+  background: #fff8e8;
+  border: 1px solid #f5d996;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.review-pending-quality-feedback strong { color: #633806; }
+.review-pending-quality-card footer { justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+@media (max-width: 640px) {
+  .review-pending-quality { padding: 12px; }
+  .review-pending-quality > header { align-items: flex-start; }
+  .review-pending-quality-card footer { align-items: stretch; flex-direction: column-reverse; }
+  .review-pending-quality-card footer button { justify-content: center; width: 100%; }
+}
+
 .review-generation-progress.is-running {
   color: #475569;
 }

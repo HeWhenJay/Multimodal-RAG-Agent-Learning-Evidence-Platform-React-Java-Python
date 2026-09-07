@@ -689,7 +689,7 @@ class InMemoryRagStore:
         )
 
     @logged_rag_method("evidence.list", "memory_list_evidences", "读取内存模式文档 evidence")
-    def list_evidences(self, document_id: str, limit: int = 20) -> list[Evidence]:
+    def list_evidences(self, document_id: str, limit: int = 20, *, full_text: bool = False) -> list[Evidence]:
         chunk_ids = [
             chunk.chunk_id
             for chunk in sorted(
@@ -698,7 +698,13 @@ class InMemoryRagStore:
             )
             if chunk.document_id == document_id
         ]
-        return [self._to_evidence(chunk_id, 1.0, retrieval_source="summary") for chunk_id in chunk_ids[:limit]]
+        evidences = [self._to_evidence(chunk_id, 1.0, retrieval_source="summary") for chunk_id in chunk_ids[:limit]]
+        if not full_text:
+            return evidences
+        return [
+            evidence.model_copy(update={"snippet": self.chunks[chunk_id].text.strip()})
+            for evidence, chunk_id in zip(evidences, chunk_ids[:limit], strict=True)
+        ]
 
     def promote_staged_index(
         self,

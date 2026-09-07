@@ -30,13 +30,13 @@ import {
   moveAgentConversation
 } from '../api/agent';
 import type { AgentConversationFolder, AgentConversationTree, AgentTask } from '../api/types';
-import { REVIEW_OVERVIEW_UPDATED_EVENT, fetchReviewOverview, syncReviewMaterials, type ReviewOverview } from '../api/reviews';
+import { REVIEW_OVERVIEW_UPDATED_EVENT, fetchReviewOverview, type ReviewOverview } from '../api/reviews';
 import { MATERIAL_FILE_ACCEPT, MATERIAL_UPLOADED_EVENT, useMaterialUpload } from '../hooks/useMaterialUpload';
 import { useAuth } from '../stores/auth';
 
 const navItems = [
   { to: '/', label: '\u5de5\u4f5c\u53f0', icon: LayoutDashboard },
-  { to: '/materials', label: '\u5b66\u4e60\u8d44\u6599', icon: BookOpen },
+  { to: '/materials', label: '\u5b66\u4e60', icon: BookOpen },
   { to: '/agent', label: 'Agent', icon: WandSparkles },
   { to: '/reviews', label: '\u590d\u4e60\u4e2d\u5fc3', icon: CalendarClock },
   { to: '/settings', label: '\u7cfb\u7edf\u8bbe\u7f6e', icon: Settings }
@@ -66,7 +66,6 @@ export function AppLayout() {
   // 定时读取服务端持久化到期数量，并在已授权且页面隐藏时发送一次浏览器提醒。
   useEffect(() => {
     let active = true;
-    let syncInFlight = false;
     const refreshReviewOverview = async () => {
       try {
         const overview = await fetchReviewOverview();
@@ -78,29 +77,18 @@ export function AppLayout() {
         // 复习服务暂不可用时不影响其他工作台功能。
       }
     };
-    const syncAndRefreshReviewOverview = async () => {
-      if (syncInFlight) return;
-      syncInFlight = true;
-      try {
-        // 资料上传事件只处理一份新完成入库的资料，概览事件本身不触发模型调用。
-        await syncReviewMaterials(1).catch(() => undefined);
-        await refreshReviewOverview();
-      } finally {
-        syncInFlight = false;
-      }
-    };
     void refreshReviewOverview();
-    // 普通轮询只读取持久化概览；资料上传事件才触发增量卡片生成，避免重复调用 LLM。
+    // 普通轮询和上传事件都只读取持久化概览；复习内容只能在学习页确认后创建。
     const timer = window.setInterval(() => void refreshReviewOverview(), 60_000);
     window.addEventListener(REVIEW_OVERVIEW_UPDATED_EVENT, refreshReviewOverview);
-    window.addEventListener(MATERIAL_UPLOADED_EVENT, syncAndRefreshReviewOverview);
+    window.addEventListener(MATERIAL_UPLOADED_EVENT, refreshReviewOverview);
     window.addEventListener('review-notification-permission-updated', refreshReviewOverview);
     window.addEventListener('focus', refreshReviewOverview);
     return () => {
       active = false;
       window.clearInterval(timer);
       window.removeEventListener(REVIEW_OVERVIEW_UPDATED_EVENT, refreshReviewOverview);
-      window.removeEventListener(MATERIAL_UPLOADED_EVENT, syncAndRefreshReviewOverview);
+      window.removeEventListener(MATERIAL_UPLOADED_EVENT, refreshReviewOverview);
       window.removeEventListener('review-notification-permission-updated', refreshReviewOverview);
       window.removeEventListener('focus', refreshReviewOverview);
     };

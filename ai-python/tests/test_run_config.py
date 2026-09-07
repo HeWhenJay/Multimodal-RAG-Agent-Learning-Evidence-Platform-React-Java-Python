@@ -9,6 +9,7 @@ from run import (
     load_runtime_config,
     main,
     parse_args,
+    publish_managed_worker_pids,
     rag_task_worker_enabled,
     worker_config_args,
 )
@@ -20,6 +21,13 @@ def test_llm_io_thread_pool_config_env_mapping_is_effective():
     env_defaults = build_env_defaults({"llm": {"io-max-workers": 24}})
 
     assert env_defaults["LLM_IO_MAX_WORKERS"] == "24"
+
+
+def test_readiness_timeout_config_env_mapping_is_effective():
+    """生产探针超时必须能由 YAML 覆盖。"""
+    env_defaults = build_env_defaults({"health": {"readiness": {"timeout-seconds": 7}}})
+
+    assert env_defaults["HEALTH_READINESS_TIMEOUT_SECONDS"] == "7"
 
 
 def test_fusion_and_local_rerank_config_env_mapping_is_effective():
@@ -86,23 +94,21 @@ def test_answer_guard_config_env_mapping_is_effective():
     assert env_defaults["RAG_ANSWER_STRICT_MODE"] == "true"
 
 
-def test_review_llm_config_uses_dedicated_environment_variables():
-    """复习模型的中转地址、模型、思考强度和密钥均映射到专用环境变量。"""
+def test_gpt_deepseek_config_uses_dedicated_environment_variables():
+    """GPT/DeepSeek 地址、模型、思考强度和密钥文件均由独立配置映射。"""
     env_defaults = build_env_defaults(
         {
+            "gpt-deepseek": {
+                "base-url": "https://gateway.example/v1",
+                "model": "gpt-5.6-terra",
+                "reasoning-effort": "medium",
+                "thinking-enabled": True,
+                "api-key": "test-gateway-key",
+                "credentials-file": "/tmp/key.txt",
+                "fallback": {"enabled": False},
+            },
             "review": {
                 "llm": {
-                    "base-url": "http://localhost:58966/v1",
-                    "model": "gpt-5.6-terra",
-                    "reasoning-effort": "max",
-                    "thinking-enabled": True,
-                    "api-key": "test-review-key",
-                    "fallback": {
-                        "enabled": True,
-                        "model": "deepseek-v4-flash",
-                        "base-url": "https://api.deepseek.com",
-                        "api-key": "test-fallback-key",
-                    },
                     "timeout-seconds": 45,
                     "max-in-flight": 8,
                     "cockpit": {
@@ -128,15 +134,13 @@ def test_review_llm_config_uses_dedicated_environment_variables():
         }
     )
 
-    assert env_defaults["REVIEW_LLM_API_KEY"] == "test-review-key"
-    assert env_defaults["REVIEW_LLM_BASE_URL"] == "http://localhost:58966/v1"
-    assert env_defaults["REVIEW_LLM_MODEL"] == "gpt-5.6-terra"
-    assert env_defaults["REVIEW_LLM_REASONING_EFFORT"] == "max"
-    assert env_defaults["REVIEW_LLM_THINKING_ENABLED"] == "true"
-    assert env_defaults["REVIEW_LLM_FALLBACK_ENABLED"] == "true"
-    assert env_defaults["REVIEW_LLM_FALLBACK_MODEL"] == "deepseek-v4-flash"
-    assert env_defaults["REVIEW_LLM_FALLBACK_BASE_URL"] == "https://api.deepseek.com"
-    assert env_defaults["REVIEW_LLM_FALLBACK_API_KEY"] == "test-fallback-key"
+    assert env_defaults["GPT_DEEPSEEK_API_KEY"] == "test-gateway-key"
+    assert env_defaults["GPT_DEEPSEEK_BASE_URL"] == "https://gateway.example/v1"
+    assert env_defaults["GPT_DEEPSEEK_CREDENTIALS_FILE"] == "/tmp/key.txt"
+    assert env_defaults["GPT_DEEPSEEK_MODEL"] == "gpt-5.6-terra"
+    assert env_defaults["GPT_DEEPSEEK_REASONING_EFFORT"] == "medium"
+    assert env_defaults["GPT_DEEPSEEK_THINKING_ENABLED"] == "true"
+    assert env_defaults["GPT_DEEPSEEK_FALLBACK_ENABLED"] == "false"
     assert env_defaults["REVIEW_EXTRACTION_TIMEOUT_SECONDS"] == "45"
     assert env_defaults["REVIEW_DEEPSEEK_MAX_IN_FLIGHT"] == "8"
     assert env_defaults["REVIEW_COCKPIT_RETRY_ENABLED"] == "true"
@@ -443,6 +447,18 @@ def test_generic_worker_command_reuses_current_interpreter_and_config_arguments(
 
     assert command[1:3] == ["-m", "app.workers.agent_task_worker"]
     assert command[3:] == ["--config", "config/local.yml"]
+
+
+def test_managed_worker_pids_are_published_for_readiness(monkeypatch):
+    """API 子进程应继承可用于就绪探针的受监督 Worker 列表。"""
+    class FakeManagedWorker:
+        process = type("FakeProcess", (), {"pid": 4321})()
+
+    monkeypatch.delenv("AI_MANAGED_WORKERS", raising=False)
+
+    publish_managed_worker_pids([("review-task", FakeManagedWorker())])
+
+    assert os.environ["AI_MANAGED_WORKERS"] == "review-task=4321"
 
 
 def test_run_entry_starts_and_stops_cron_subprocess(monkeypatch):

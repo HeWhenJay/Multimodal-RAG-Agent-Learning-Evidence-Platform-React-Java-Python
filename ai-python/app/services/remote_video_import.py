@@ -18,7 +18,10 @@ import threading
 import time
 from types import MethodType
 from typing import Any, Callable, Iterator
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+import unicodedata
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
+
+import httpx
 
 from app.core.result import BusinessError
 
@@ -33,10 +36,13 @@ DOUYIN_HOSTS = {
     "www.iesdouyin.com",
 }
 BILIBILI_VIDEO_PATTERN = re.compile(r"^(?:BV[0-9A-Za-z]{8,20}|av[0-9]+)$", re.IGNORECASE)
+BILIBILI_PAGE_LIST_ENDPOINT = "https://api.bilibili.com/x/player/pagelist"
+REMOTE_VIDEO_BATCH_MAX_CANDIDATES = 200
+REMOTE_VIDEO_BATCH_MAX_FRAGMENT_VIDEOS = 8
 DOUYIN_VIDEO_ID_PATTERN = re.compile(r"^[0-9]{5,32}$")
 DOUYIN_SHORT_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{2,80}$")
 REMOTE_VIDEO_URL_CANDIDATE_PATTERN = re.compile(
-    r"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+",
+    r"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%\-\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+",
     re.IGNORECASE,
 )
 REMOTE_VIDEO_URL_TRAILING_PUNCTUATION = ".,;:!?，。！？、；：)]）】》」』}>"
@@ -68,6 +74,45 @@ class ExtractedRemoteVideoUrl:
 
     value: str
     line_number: int
+
+
+@dataclass(frozen=True)
+class BilibiliPage:
+    """Bilibili 合集中的一个可下载分 P。"""
+
+    page: int
+    title: str
+
+
+class BilibiliTextFragmentPageResolver:
+    """把浏览器选中文字链接中的分集标题还原为真实分 P。"""
+
+    def __init__(self, page_loader: Callable[[str], list[BilibiliPage]] | None = None) -> None:
+        self._page_loader = page_loader or fetch_bilibili_pages
+        self._page_cache: dict[str, list[BilibiliPage]] = {}
+
+    def resolve(self, value: str, remote: RemoteVideoUrl) -> RemoteVideoUrl:
+        """仅在文字锚点能唯一匹配分集标题时覆盖链接中遗留的 p 参数。"""
+        if remote.platform != "bilibili":
+            return remote
+        tokens = extract_bilibili_text_fragment_tokens(value)
+        if not tokens:
+            return remote
+        if remote.video_id not in self._page_cache:
+            try:
+                self._page_cache[remote.video_id] = self._page_loader(remote.video_id)
+            except Exception:
+                logger.warning("读取 Bilibili 分集清单失败，拒绝按链接原始分 P 猜测，videoId=%s", remote.video_id)
+                self._page_cache[remote.video_id] = []
+        pages = self._page_cache[remote.video_id]
+        if not pages:
+            raise BusinessError("Bilibili 分集信息暂时无法读取，请稍后重试")
+        page = match_bilibili_page_from_text_fragment(tokens, pages)
+        if page is None:
+            raise BusinessError("无法根据链接中的标题确定 Bilibili 分集，请复制该分集的完整链接")
+        query = urlencode({"p": page}) if page > 1 else ""
+        canonical = urlunsplit(("https", "www.bilibili.com", f"/video/{remote.video_id}", query, ""))
+        return replace(remote, canonical_url=canonical, page=page)
 
 
 @dataclass
@@ -251,6 +296,104 @@ def trim_remote_video_url_candidate(value: str) -> str:
             break
         candidate = candidate[:-1]
     return candidate
+
+
+def extract_bilibili_text_fragment_tokens(value: str) -> tuple[str, ...]:
+    """读取 Chromium text fragment，并保留 prefix/start/end/suffix 的先后约束。"""
+    try:
+        fragment = urlsplit(str(value or "")).fragment
+    except ValueError:
+        return ()
+    marker = ":~:"
+    if marker not in fragment:
+        return ()
+    directives = fragment.split(marker, 1)[1]
+    for directive in directives.split("&"):
+        raw_key, separator, raw_value = directive.partition("=")
+        if not separator or unquote(raw_key) != "text":
+            continue
+        # Text Fragment 的分隔逗号必须在解码前识别，正文中的逗号会以 %2C 表示。
+        raw_parts = raw_value.split(",")
+        if not 1 <= len(raw_parts) <= 4:
+            continue
+        prefix: list[str] = []
+        suffix: list[str] = []
+        if len(raw_parts) >= 2 and raw_parts[0].endswith("-"):
+            prefix = [raw_parts.pop(0)[:-1]]
+        if len(raw_parts) >= 2 and raw_parts[-1].startswith("-"):
+            suffix = [raw_parts.pop()[1:]]
+        tokens = tuple(
+            normalized_bilibili_title_fragment(unquote(part))
+            for part in [*prefix, *raw_parts, *suffix]
+            if part
+        )
+        tokens = tuple(token for token in tokens if token)
+        if tokens and sum(len(token) for token in tokens) >= 6:
+            return tokens
+    return ()
+
+
+def match_bilibili_page_from_text_fragment(
+    tokens: tuple[str, ...],
+    pages: list[BilibiliPage],
+) -> int | None:
+    """只接受唯一标题匹配，避免短锚点把视频静默改到错误分 P。"""
+    combined = "".join(tokens)
+    adjacent_matches = [
+        page.page
+        for page in pages
+        if combined in normalized_bilibili_title_fragment(page.title)
+    ]
+    if len(adjacent_matches) == 1:
+        return adjacent_matches[0]
+
+    ordered_matches: list[int] = []
+    for page in pages:
+        title = normalized_bilibili_title_fragment(page.title)
+        offset = 0
+        for token in tokens:
+            index = title.find(token, offset)
+            if index < 0:
+                break
+            offset = index + len(token)
+        else:
+            ordered_matches.append(page.page)
+    return ordered_matches[0] if len(ordered_matches) == 1 else None
+
+
+def normalized_bilibili_title_fragment(value: str) -> str:
+    """忽略标题分隔符、空白和全半角差异，保留文字、字母与数字。"""
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return "".join(character for character in normalized if character.isalnum())
+
+
+def fetch_bilibili_pages(video_id: str) -> list[BilibiliPage]:
+    """从固定官方接口匿名读取分集标题，不接受调用方提供网络目标。"""
+    if not BILIBILI_VIDEO_PATTERN.fullmatch(video_id):
+        raise ValueError("invalid Bilibili video id")
+    query = {"bvid": video_id} if video_id.startswith("BV") else {"aid": video_id[2:]}
+    with httpx.Client(
+        follow_redirects=False,
+        timeout=httpx.Timeout(3.0),
+        headers={"User-Agent": "Mozilla/5.0 RAG-Remote-Video-Importer/1.0"},
+    ) as client:
+        response = client.get(BILIBILI_PAGE_LIST_ENDPOINT, params=query)
+        response.raise_for_status()
+        payload = response.json()
+    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), list):
+        raise ValueError("invalid Bilibili page list response")
+    pages: list[BilibiliPage] = []
+    for item in payload["data"]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            page = int(item.get("page"))
+        except (TypeError, ValueError):
+            continue
+        title = str(item.get("part") or "").strip()
+        if 1 <= page <= 999 and title:
+            pages.append(BilibiliPage(page=page, title=title))
+    return pages
 
 
 def download_bilibili_video(

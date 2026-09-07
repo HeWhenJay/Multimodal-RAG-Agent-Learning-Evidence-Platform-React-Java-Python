@@ -50,14 +50,15 @@ import {
   deleteReviewMaterials,
   deleteReviewFolder,
   fetchDueReviewGroups,
+  fetchPendingReviewCards,
   fetchReviewCard,
   fetchReviewFolders,
   fetchReviewMaterials,
   fetchReviewOverview,
   generateReviewMaterial,
   gradeReviewCard,
+  keepPendingReviewCard,
   renameReviewFolder,
-  syncReviewMaterials,
   updateDueReviewGroupOrder,
   updateReviewSettings,
   type ReviewCard,
@@ -71,12 +72,10 @@ import {
   type ReviewMissingKnowledgeResult,
   type ReviewMissingKnowledgeTask,
   type ReviewOverview,
-  type ReviewSettings,
-  type ReviewSyncResult
+  type ReviewSettings
 } from '../../api/reviews';
 import { buildEvidenceOpenHref } from '../../utils/evidenceLinks';
 import type { RagEvidence } from '../../api/types';
-import { MATERIAL_UPLOADED_EVENT } from '../../hooks/useMaterialUpload';
 import '../../styles/ReviewCenter.css';
 import { ReviewMissingKnowledgeDialog, type MissingKnowledgeTarget } from './ReviewMissingKnowledgeDialog';
 import { ReviewManualCardDialog, type ManualCardTarget } from './ReviewManualCardDialog';
@@ -113,7 +112,6 @@ const RATING_OPTIONS: Array<{ rating: ReviewRating; label: string; detail: strin
 ];
 
 const TIMEZONE_OPTIONS = ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Taipei', 'Asia/Singapore', 'UTC'];
-const MAX_AUTOMATIC_REVIEW_SYNC_COUNT = 100;
 
 // 复习中心按上传资料展示每日到期 group，每张小卡片独立揭示、定位和评分。
 export function ReviewCenter() {
@@ -121,11 +119,10 @@ export function ReviewCenter() {
   const { updateDragAutoScroll, stopDragAutoScroll } = useDragAutoScroll();
   const [overview, setOverview] = useState<ReviewOverview | null>(null);
   const [groups, setGroups] = useState<ReviewCardGroup[]>([]);
+  const [pendingQualityCards, setPendingQualityCards] = useState<ReviewCard[]>([]);
   const [materials, setMaterials] = useState<ReviewMaterial[]>([]);
   const [folders, setFolders] = useState<ReviewFolder[]>([]);
   const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
-  const [syncMessage, setSyncMessage] = useState('');
   const [error, setError] = useState('');
   const [revealedCards, setRevealedCards] = useState<Record<number, ReviewCard>>({});
   const [revealLoadingId, setRevealLoadingId] = useState<number | null>(null);
@@ -173,13 +170,14 @@ export function ReviewCenter() {
   const [materialRewriteTarget, setMaterialRewriteTarget] = useState<MaterialRewriteTarget | null>(null);
   const [segmentWorkspaceTarget, setSegmentWorkspaceTarget] = useState<ReviewSegmentWorkspaceTarget | null>(null);
   const [cardActionLoadingId, setCardActionLoadingId] = useState<number | null>(null);
+  const [cardActionLoadingKind, setCardActionLoadingKind] = useState<'EDIT' | 'REWRITE' | 'KEEP' | null>(null);
   const [locatedMaterialId, setLocatedMaterialId] = useState<number | null>(null);
   const locateTimerRef = useRef<number | null>(null);
   const settingsDirtyRef = useRef(false);
-  const syncPromiseRef = useRef<Promise<ReviewSyncResult> | null>(null);
   const reviewStartedAtRef = useRef<Record<number, number>>({});
   const groupsRef = useRef<ReviewCardGroup[]>([]);
   const groupReadVersionRef = useRef(0);
+  const pendingReadVersionRef = useRef(0);
   const orderInteractionRef = useRef(false);
   const dragSourceIdRef = useRef<number | null>(null);
   const dragSnapshotOrderRef = useRef<number[]>([]);
@@ -202,7 +200,7 @@ export function ReviewCenter() {
     .map(resolveMaterialId)
     .filter((materialId): materialId is number => materialId !== null);
   const hasGeneratingMaterials = materials.some((material) => (material.status || '').toUpperCase() === 'GENERATING');
-  const generationPollingActive = syncing || busyMaterialId !== null || reviewFeedbackBusy || hasGeneratingMaterials;
+  const generationPollingActive = busyMaterialId !== null || reviewFeedbackBusy || hasGeneratingMaterials;
 
   // 同步维护可立即读取的 group 引用，拖拽事件无需等待 React 批量提交状态。
   const updateGroups = useCallback((update: SetStateAction<ReviewCardGroup[]>) => {
@@ -257,36 +255,24 @@ export function ReviewCenter() {
   }
 
   // 同一页面始终只启动一条串行同步链，避免 StrictMode、上传事件和手动检查重复调用模型。
-  const startReviewSyncQueue = useCallback((onProgress?: ReviewSyncProgressHandler) => {
-    if (syncPromiseRef.current) return syncPromiseRef.current;
-    const promise = drainPendingReviewMaterials(onProgress);
-    syncPromiseRef.current = promise;
-    void promise.then(
-      () => {
-        if (syncPromiseRef.current === promise) syncPromiseRef.current = null;
-      },
-      () => {
-        if (syncPromiseRef.current === promise) syncPromiseRef.current = null;
-      }
-    );
-    return promise;
-  }, []);
-
   // 同时读取概览、分组队列和资料状态，单个区域失败时保留其余数据。
   const loadData = useCallback(async () => {
     const groupReadVersion = ++groupReadVersionRef.current;
+    const pendingReadVersion = ++pendingReadVersionRef.current;
     const groupsMayApply = !orderInteractionRef.current;
     const results = await Promise.allSettled([
       fetchReviewOverview(),
       fetchDueReviewGroups(100),
       fetchReviewMaterials(),
-      fetchReviewFolders()
+      fetchReviewFolders(),
+      fetchPendingReviewCards()
     ]);
     const failures: string[] = [];
     const overviewResult = results[0];
     const groupsResult = results[1];
     const materialsResult = results[2];
     const foldersResult = results[3];
+    const pendingCardsResult = results[4];
     if (overviewResult.status === 'fulfilled') {
       setOverview(overviewResult.value);
       if (!settingsDirtyRef.current) setSettingsDraft(normalizeSettings(overviewResult.value.settings));
@@ -309,7 +295,14 @@ export function ReviewCenter() {
     } else {
       failures.push('复习文件夹');
     }
-    if (failures.length === 4) throw new Error('复习数据加载失败，请稍后重试');
+    if (pendingCardsResult.status === 'fulfilled') {
+      if (pendingReadVersion === pendingReadVersionRef.current) {
+        setPendingQualityCards(pendingCardsResult.value);
+      }
+    } else {
+      failures.push('待确认卡片');
+    }
+    if (failures.length === 5) throw new Error('复习数据加载失败，请稍后重试');
     setError(failures.length ? `${failures.join('、')}暂时不可用` : '');
   }, [updateGroups]);
 
@@ -364,8 +357,15 @@ export function ReviewCenter() {
       if (reading) return;
       reading = true;
       try {
-        const result = await fetchReviewMaterials();
-        if (active) setMaterials(result);
+        const pendingReadVersion = ++pendingReadVersionRef.current;
+        const [materialsResult, pendingCardsResult] = await Promise.allSettled([
+          fetchReviewMaterials(),
+          fetchPendingReviewCards()
+        ]);
+        if (active && materialsResult.status === 'fulfilled') setMaterials(materialsResult.value);
+        if (active && pendingCardsResult.status === 'fulfilled' && pendingReadVersion === pendingReadVersionRef.current) {
+          setPendingQualityCards(pendingCardsResult.value);
+        }
       } catch {
         // 主同步请求负责最终错误提示，短轮询失败时保留最后一份阶段快照。
       } finally {
@@ -388,14 +388,18 @@ export function ReviewCenter() {
   useEffect(() => {
     const refresh = () => {
       const groupReadVersion = ++groupReadVersionRef.current;
+      const pendingReadVersion = ++pendingReadVersionRef.current;
       const groupsMayApply = !orderInteractionRef.current;
-      void Promise.allSettled([fetchReviewOverview(), fetchDueReviewGroups(100)]).then(([overviewResult, groupsResult]) => {
+      void Promise.allSettled([fetchReviewOverview(), fetchDueReviewGroups(100), fetchPendingReviewCards()]).then(([overviewResult, groupsResult, pendingCardsResult]) => {
         if (overviewResult.status === 'fulfilled') {
           setOverview(overviewResult.value);
           if (!settingsDirtyRef.current) setSettingsDraft(normalizeSettings(overviewResult.value.settings));
         }
         if (groupsResult.status === 'fulfilled' && groupsMayApply && groupReadVersion === groupReadVersionRef.current && !orderInteractionRef.current) {
           updateGroups(groupsResult.value.groups);
+        }
+        if (pendingCardsResult.status === 'fulfilled' && pendingReadVersion === pendingReadVersionRef.current) {
+          setPendingQualityCards(pendingCardsResult.value);
         }
       });
     };
@@ -406,30 +410,6 @@ export function ReviewCenter() {
       window.removeEventListener('focus', refresh);
     };
   }, [updateGroups]);
-
-  // 上传新资料后只触发一次增量同步，不在普通概览轮询中重复调用模型。
-  useEffect(() => {
-    const onMaterialUploaded = () => void runSync();
-    window.addEventListener(MATERIAL_UPLOADED_EVENT, onMaterialUploaded);
-    return () => window.removeEventListener(MATERIAL_UPLOADED_EVENT, onMaterialUploaded);
-  }, [syncing]);
-
-  async function runSync() {
-    setSyncing(true);
-    setError('');
-    try {
-      const result = await startReviewSyncQueue(async (progress) => {
-        setSyncMessage(formatSyncMessage(progress));
-        await loadData();
-      });
-      setSyncMessage(formatSyncMessage(result));
-      await loadData();
-    } catch (syncError) {
-      setError(syncError instanceof Error ? syncError.message : '学习资料同步失败');
-    } finally {
-      setSyncing(false);
-    }
-  }
 
   // 开始一次排序交互，并使更早发出的 group 查询结果失效。
   function beginOrderInteraction(allowSingleGroup = false) {
@@ -651,6 +631,7 @@ export function ReviewCenter() {
   async function openCardEditor(card: ReviewCard, action: 'EDIT' | 'REWRITE') {
     if (cardActionLoadingId !== null) return;
     setCardActionLoadingId(card.id);
+    setCardActionLoadingKind(action);
     setGradeError('');
     try {
       const fullCard = revealedCards[card.id]?.answer ? revealedCards[card.id] : await fetchReviewCard(card.id);
@@ -660,6 +641,7 @@ export function ReviewCenter() {
       setGradeError(actionError instanceof Error ? actionError.message : '卡片内容读取失败');
     } finally {
       setCardActionLoadingId(null);
+      setCardActionLoadingKind(null);
     }
   }
 
@@ -669,8 +651,35 @@ export function ReviewCenter() {
       cards: group.cards.map((card) => card.id === updated.id ? hideReviewCardAnswer(updated) : card)
     })));
     setRevealedCards((previous) => previous[updated.id] ? { ...previous, [updated.id]: updated } : previous);
+    pendingReadVersionRef.current += 1;
+    setPendingQualityCards((previous) => previous.filter((card) => card.id !== updated.id));
     setFolderMessage('卡片内容已更新，原复习进度保持不变');
     window.dispatchEvent(new Event(REVIEW_CONTENT_UPDATED_EVENT));
+    void loadData().catch((refreshError) => {
+      setError(refreshError instanceof Error ? refreshError.message : '卡片已更新，但复习数据刷新失败');
+    });
+  }
+
+  async function keepPendingCard(card: ReviewCard) {
+    if (cardActionLoadingId !== null) return;
+    setCardActionLoadingId(card.id);
+    setCardActionLoadingKind('KEEP');
+    setGradeError('');
+    try {
+      await keepPendingReviewCard(card.id);
+      pendingReadVersionRef.current += 1;
+      setPendingQualityCards((previous) => previous.filter((item) => item.id !== card.id));
+      setFolderMessage(`已保留“${card.question}”`);
+      window.dispatchEvent(new Event(REVIEW_CONTENT_UPDATED_EVENT));
+      void loadData().catch((refreshError) => {
+        setError(refreshError instanceof Error ? refreshError.message : '卡片已保留，但复习数据刷新失败');
+      });
+    } catch (keepError) {
+      setGradeError(keepError instanceof Error ? keepError.message : '保留卡片失败');
+    } finally {
+      setCardActionLoadingId(null);
+      setCardActionLoadingKind(null);
+    }
   }
 
   // 评分后移除当前卡片，再用服务端队列补齐剩余每日额度。
@@ -852,20 +861,20 @@ export function ReviewCenter() {
       const result = await generateReviewMaterial(materialId, options);
       if (result.status === 'GENERATING') {
         setReviewFeedbackTarget(null);
-        setSyncMessage(`“${material.title}”已转入后台生成，请稍后查看进度`);
+        setFolderMessage(`“${material.title}”已转入后台生成，请稍后查看进度`);
       } else if (result.status === 'NEEDS_REVIEW' || result.needsManualReview) {
         if (reviewFeedbackDismissedMaterialIdRef.current !== materialId) {
           setReviewFeedbackTarget(result);
         }
-        setSyncMessage(`“${material.title}”自动修复仍未通过，请补充说明后再试`);
+        setFolderMessage(`“${material.title}”自动修复仍未通过，请补充说明后再试`);
       } else if (result.status === 'FAILED') {
         if (reviewFeedbackDismissedMaterialIdRef.current !== materialId) {
           setReviewFeedbackTarget(result);
         }
-        setSyncMessage(`“${material.title}”暂时生成失败，可补充说明后重试`);
+        setFolderMessage(`“${material.title}”暂时生成失败，可补充说明后重试`);
       } else {
         setReviewFeedbackTarget(null);
-        setSyncMessage(`“${material.title}”已重新生成复习卡片`);
+        setFolderMessage(`“${material.title}”已重新生成复习卡片`);
       }
       await loadData();
     } catch (generateError) {
@@ -885,7 +894,7 @@ export function ReviewCenter() {
       ? { ...group, cards: replacementCards, dueCardCount: replacementCards.length }
       : group));
     setMaterialRewriteTarget(null);
-    setSyncMessage(`“${result.material.title}”已将原卡片重组为 ${result.cards.length} 张新卡片`);
+    setFolderMessage(`“${result.material.title}”已将原卡片重组为 ${result.cards.length} 张新卡片`);
     window.dispatchEvent(new Event(REVIEW_CONTENT_UPDATED_EVENT));
     await loadData();
   }
@@ -1069,10 +1078,6 @@ export function ReviewCenter() {
         </div>
         <div className="review-header-actions">
           <button className="outline-action" type="button" onClick={() => navigate('/reviews/cards')}><LibraryBig size={16} />全部卡片</button>
-          <button className="outline-action" type="button" onClick={() => void runSync()} disabled={syncing || orderBusy}>
-            {syncing ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}
-            {syncing ? '同步中' : '同步资料'}
-          </button>
           <button className="icon-button compact" type="button" title="刷新复习数据" aria-label="刷新复习数据" onClick={() => void loadData()} disabled={orderBusy}>
             <RefreshCw size={17} />
           </button>
@@ -1080,7 +1085,6 @@ export function ReviewCenter() {
       </header>
 
       {error ? <div className="review-alert danger"><CircleAlert size={17} />{error}</div> : null}
-      {syncMessage ? <div className="review-alert"><Check size={17} />{syncMessage}</div> : null}
       {gradeMessage ? <div className="review-alert success"><Check size={17} />{gradeMessage}</div> : null}
       {gradeError ? <div className="review-alert danger"><CircleAlert size={17} />{gradeError}</div> : null}
       {deleteMessage ? <div className="review-alert success"><Check size={17} />{deleteMessage}</div> : null}
@@ -1089,6 +1093,16 @@ export function ReviewCenter() {
       {orderError ? <div className="review-alert danger" role="alert"><CircleAlert size={17} />{orderError}</div> : null}
       {folderMessage ? <div className="review-alert success" role="status"><Check size={17} />{folderMessage}</div> : null}
       {folderError ? <div className="review-alert danger" role="alert"><CircleAlert size={17} />{folderError}</div> : null}
+
+      {pendingQualityCards.length ? (
+        <PendingQualityReview
+          cards={pendingQualityCards}
+          busyCardId={cardActionLoadingId}
+          busyAction={cardActionLoadingKind}
+          onKeep={(card) => void keepPendingCard(card)}
+          onRegenerate={(card) => void openCardEditor(card, 'REWRITE')}
+        />
+      ) : null}
 
       <section className="review-stat-strip" aria-label="复习统计">
         <div className="review-stat primary"><span>未归档待复习</span><strong>{dueMaterialCount}</strong><small>{overview && overview.dueCount > totalCards ? `到期积压 ${overview.dueCount} 张卡片` : totalCards ? `当前展示 ${groups.length} 份资料 · ${totalCards} 张卡片` : '未归档队列已清空'}</small></div>
@@ -1119,7 +1133,7 @@ export function ReviewCenter() {
           <div className="review-section-heading"><div><h3 id="review-queue-title">今日复习资料</h3><span>{groups.length ? `${groups.length} 份未归档资料 · ${totalCards} 张卡片` : '暂无未归档到期资料'}</span></div><div className="review-section-actions">{groups.length > 1 ? <button className="icon-text-action review-expand-all-action" type="button" onClick={() => setExpandedGroupIds(Object.fromEntries(groups.map((group) => [group.materialId, !allGroupsExpanded])))} aria-label={allGroupsExpanded ? '收起全部资料内容' : '展开全部资料内容'}>{allGroupsExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}{allGroupsExpanded ? '全部收起' : '全部展开'}</button> : null}{orderSaving ? <span className="review-order-saving" role="status"><Loader2 className="spin" size={14} />保存排序</span> : selectedCardIdList.length ? <button className="outline-action small danger-outline" type="button" onClick={requestCardBatchDeletion} disabled={deletingKey !== null || orderBusy}><Trash2 size={14} />删除选中 {selectedCardIdList.length}</button> : <Clock3 size={18} />}</div></div>
           <p className="review-visually-hidden" id="review-order-instructions">拖动手柄调整资料优先级，接近页面上下边缘时自动滚动；也可在序号框中直接填写目标位置，键盘可使用上下方向键移动，Home 置顶，End 置底。</p>
           {loading ? <div className="review-loading"><Loader2 className="spin" size={22} /><span>正在读取复习队列</span></div> : null}
-          {!loading && groups.length === 0 ? <EmptyReviewQueue onSync={() => void runSync()} syncing={syncing} /> : null}
+          {!loading && groups.length === 0 ? <EmptyReviewQueue onOpenLearning={() => navigate('/materials')} /> : null}
           {!loading && groups.length > 0 ? groups.map((group, groupIndex) => {
             const showBefore = dragPreview?.targetId === group.materialId && dragPreview.placement === 'before';
             const showAfter = dragPreview?.targetId === group.materialId && dragPreview.placement === 'after';
@@ -1224,6 +1238,48 @@ export function ReviewCenter() {
       <ReviewMaterialRewriteDialog target={materialRewriteTarget} onClose={() => setMaterialRewriteTarget(null)} onApplied={applyMaterialRewrite} />
       <ReviewSegmentWorkspaceDialog target={segmentWorkspaceTarget} onClose={() => setSegmentWorkspaceTarget(null)} onApplied={applyMaterialRewrite} />
     </div>
+  );
+}
+
+function PendingQualityReview({
+  cards,
+  busyCardId,
+  busyAction,
+  onKeep,
+  onRegenerate
+}: {
+  cards: ReviewCard[];
+  busyCardId: number | null;
+  busyAction: 'EDIT' | 'REWRITE' | 'KEEP' | null;
+  onKeep: (card: ReviewCard) => void;
+  onRegenerate: (card: ReviewCard) => void;
+}) {
+  return (
+    <section className="review-pending-quality" aria-labelledby="review-pending-quality-title">
+      <header>
+        <div><AlertTriangle size={18} /><div><h3 id="review-pending-quality-title">待确认卡片</h3><p>自动门禁只提供建议。请逐张保留或重新生成，其他卡片不会受影响。</p></div></div>
+        <span>{cards.length} 张待处理</span>
+      </header>
+      <div className="review-pending-quality-grid">
+        {cards.map((card) => {
+          const keeping = busyCardId === card.id && busyAction === 'KEEP';
+          const regenerating = busyCardId === card.id && busyAction === 'REWRITE';
+          return (
+            <article className="review-pending-quality-card" key={card.id}>
+              <div className="review-pending-quality-meta"><strong>{card.materialTitle}</strong><span>未通过自动门禁</span></div>
+              <MarkdownText content={card.question} className="review-card-question-markdown" />
+              <div className="review-answer-block"><span className="answer-label">生成答案</span><MarkdownText content={card.answer || '模型未生成有效答案'} /></div>
+              {card.hint ? <div className="review-hint"><span>生成提示</span><MarkdownText content={card.hint} /></div> : null}
+              <div className="review-pending-quality-feedback"><strong>门禁建议</strong>{(card.qualityFeedback || ['需要人工确认']).slice(0, 5).map((item, index) => <span key={`${card.id}-quality-${index}`}>{item}</span>)}</div>
+              <footer>
+                <button className="outline-action" type="button" onClick={() => onKeep(card)} disabled={busyCardId !== null}>{keeping ? <Loader2 className="spin" size={15} /> : <Check size={15} />}{keeping ? '保存中' : '保留此卡'}</button>
+                <button className="primary-action" type="button" onClick={() => onRegenerate(card)} disabled={busyCardId !== null}>{regenerating ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}{regenerating ? '读取中' : '重新生成此卡'}</button>
+              </footer>
+            </article>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -1778,8 +1834,8 @@ function materialSummary(summary?: string | null, reason?: string | null, status
   return '暂无复习摘要';
 }
 
-function EmptyReviewQueue({ onSync, syncing }: { onSync: () => void; syncing: boolean }) {
-  return <div className="review-empty-queue"><div className="empty-queue-icon"><Check size={24} /></div><h3>今天没有到期卡片</h3><p>新的资料完成索引后会自动出现在这里</p><button className="outline-action" type="button" onClick={onSync} disabled={syncing}>{syncing ? <Loader2 className="spin" size={16} /> : <RefreshCw size={16} />}{syncing ? '同步中' : '检查新资料'}</button></div>;
+function EmptyReviewQueue({ onOpenLearning }: { onOpenLearning: () => void }) {
+  return <div className="review-empty-queue"><div className="empty-queue-icon"><Check size={24} /></div><h3>今天没有到期卡片</h3><p>在学习模块选择知识点并确认后，卡片才会进入这里</p><button className="outline-action" type="button" onClick={onOpenLearning}><BookOpen size={16} />前往学习</button></div>;
 }
 
 function updateDraft(setter: Dispatch<SetStateAction<ReviewSettings>>, dirtyRef: MutableRefObject<boolean>, patch: Partial<ReviewSettings>) {
@@ -1884,38 +1940,6 @@ function normalizeSettings(settings?: Partial<ReviewSettings> | null): ReviewSet
 function resolveMaterialId(material: ReviewMaterial) {
   const value = material.materialId ?? material.id;
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function formatSyncMessage(result: ReviewSyncResult) {
-  if (!result.processedMaterialCount) return '当前没有等待生成的资料';
-  const details = [result.skippedMaterialCount ? `跳过 ${result.skippedMaterialCount} 份非学习资料` : '', result.failedMaterialCount ? `${result.failedMaterialCount} 份处理失败` : ''].filter(Boolean);
-  return `已处理 ${result.processedMaterialCount} 份资料，生成 ${result.generatedCardCount} 张卡片${details.length ? `，${details.join('，')}` : ''}`;
-}
-
-type ReviewSyncProgressHandler = (result: ReviewSyncResult) => void | Promise<void>;
-
-// 用多个单资料请求串行处理首次生成或索引内容更新后的队列，并在每份完成后刷新进度。
-async function drainPendingReviewMaterials(onProgress?: ReviewSyncProgressHandler): Promise<ReviewSyncResult> {
-  const total: ReviewSyncResult = {
-    processedMaterialCount: 0,
-    generatedCardCount: 0,
-    skippedMaterialCount: 0,
-    failedMaterialCount: 0
-  };
-  for (let index = 0; index < MAX_AUTOMATIC_REVIEW_SYNC_COUNT; index += 1) {
-    const current = await syncReviewMaterials(1);
-    if (!current.processedMaterialCount) break;
-    total.processedMaterialCount += current.processedMaterialCount;
-    total.generatedCardCount += current.generatedCardCount;
-    total.skippedMaterialCount += current.skippedMaterialCount;
-    total.failedMaterialCount += current.failedMaterialCount;
-    if (onProgress) await onProgress({ ...total });
-    const reachedTerminalState = current.generatedCardCount > 0
-      || current.skippedMaterialCount > 0
-      || current.failedMaterialCount > 0;
-    if (!reachedTerminalState) break;
-  }
-  return total;
 }
 
 function formatGradeMessage(result: ReviewGradeResult, rating: ReviewRating) {

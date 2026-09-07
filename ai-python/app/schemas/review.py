@@ -44,6 +44,8 @@ class ReviewCard(BaseModel):
     reviewCount: int = Field(default=0, ge=0)
     lapseCount: int = Field(default=0, ge=0)
     isUserEdited: bool = False
+    qualityStatus: Literal["PASSED", "NEEDS_REVIEW", "ACCEPTED"] = "PASSED"
+    qualityFeedback: list[str] = Field(default_factory=list)
     updatedAt: datetime | None = None
 
 

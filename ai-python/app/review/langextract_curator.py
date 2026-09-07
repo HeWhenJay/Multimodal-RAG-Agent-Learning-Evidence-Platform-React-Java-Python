@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from app.core.gpt_deepseek_config import DEFAULT_MODEL as DEFAULT_GPT_DEEPSEEK_MODEL
 from app.core.io_concurrency import configured_cpu_workers, configured_io_workers, process_io_limiter, run_llm_io
 from app.review.cockpit_retry import call_cockpit_with_retry, cockpit_retry_policy
 from app.review.knowledge_extractor import (
@@ -145,7 +146,7 @@ class _CompletionsAuditProxy:
 
             response = call_cockpit_with_retry(
                 request_primary,
-                operation="gpt-5.6-terra LangExtract",
+                operation=f"{kwargs.get('model') or DEFAULT_GPT_DEEPSEEK_MODEL} LangExtract",
                 logger=logger,
             )
         except OpenAIError:

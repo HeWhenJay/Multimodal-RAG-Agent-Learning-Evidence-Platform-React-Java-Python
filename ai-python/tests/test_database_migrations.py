@@ -116,15 +116,12 @@ def test_review_query_index_migration_is_registered_and_idempotent() -> None:
     assert "idx_learning_review_log_user_reviewed_material" in sql
 
 
-def test_remote_video_platform_guard_migration_covers_douyin() -> None:
-    """远程视频 URL 唯一约束必须同时覆盖 Bilibili 和抖音。"""
+def test_registered_empty_remote_video_migration_stays_unchanged() -> None:
+    """已经被部署登记的空迁移必须保持为空，新 DDL 使用新的版本号。"""
     filename = "20260807_0100_add_remote_video_platform_import_guard.sql"
 
     assert filename in PYTHON_MIGRATIONS
-    sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
-    assert "DROP INDEX IF EXISTS learning_evidence.uq_learning_material_user_bilibili_url" in sql
-    assert "source IN ('bilibili', 'douyin')" in sql
-    assert "uq_learning_material_user_remote_url" in sql
+    assert not (MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8")
 
 
 def test_review_generation_repair_state_migration_is_registered() -> None:
@@ -146,3 +143,53 @@ def test_review_generation_progress_migration_is_registered() -> None:
     sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
     assert "ADD COLUMN IF NOT EXISTS generation_progress JSONB" in sql
     assert "DEFAULT '{}'::jsonb" in sql
+
+
+def test_review_card_quality_state_migration_is_registered() -> None:
+    """逐卡门禁状态必须由非破坏性迁移补齐，并支持快速读取待确认候选。"""
+    filename = "20260905_0100_add_review_card_quality_state.sql"
+
+    assert filename in PYTHON_MIGRATIONS
+    sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
+    assert "ADD COLUMN IF NOT EXISTS quality_status VARCHAR(24)" in sql
+    assert "ADD COLUMN IF NOT EXISTS quality_feedback JSONB" in sql
+    assert "idx_learning_review_card_pending_quality" in sql
+
+
+def test_review_card_rewrite_task_migration_is_registered() -> None:
+    """单卡改写任务必须有 PostgreSQL 租约、活动任务唯一约束和领取索引。"""
+    filename = "20260906_0100_create_review_card_rewrite_task.sql"
+
+    assert filename in PYTHON_MIGRATIONS
+    sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
+    assert "CREATE TABLE IF NOT EXISTS learning_evidence.learning_review_card_rewrite_task" in sql
+    assert "locked_by VARCHAR(120)" in sql
+    assert "lease_until TIMESTAMPTZ" in sql
+    assert "uq_review_card_rewrite_task_active" in sql
+    assert "WHERE status IN ('QUEUED', 'RUNNING')" in sql
+    assert "idx_review_card_rewrite_task_claim" in sql
+
+
+def test_learning_knowledge_point_migration_is_registered_and_user_scoped() -> None:
+    """学习知识点必须保留只读原文，并由用户、资料和索引版本共同隔离。"""
+    filename = "20260907_0100_create_learning_knowledge_points.sql"
+
+    assert filename in PYTHON_MIGRATIONS
+    sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
+    assert "CREATE TABLE IF NOT EXISTS learning_evidence.learning_knowledge_point" in sql
+    assert "FOREIGN KEY (material_id, user_id)" in sql
+    assert "UNIQUE (material_id, index_request_version, source_key)" in sql
+    assert "raw_text TEXT NOT NULL" in sql
+    assert "corrected_text TEXT" in sql
+
+
+def test_remote_video_platform_guard_fix_uses_a_new_migration_version() -> None:
+    """已登记过的空迁移不能承载新 DDL，既有数据库必须能执行新的修复版本。"""
+    filename = "20260907_0200_fix_remote_video_platform_import_guard.sql"
+
+    assert filename in PYTHON_MIGRATIONS
+    sql = " ".join((MIGRATION_DIRECTORY / filename).read_text(encoding="utf-8").split())
+    assert "DROP INDEX IF EXISTS learning_evidence.uq_learning_material_user_bilibili_url" in sql
+    assert "DROP INDEX IF EXISTS learning_evidence.uq_learning_material_user_douyin_url" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_material_user_remote_url" in sql
+    assert not (MIGRATION_DIRECTORY / "20260807_0100_add_remote_video_platform_import_guard.sql").read_text(encoding="utf-8")

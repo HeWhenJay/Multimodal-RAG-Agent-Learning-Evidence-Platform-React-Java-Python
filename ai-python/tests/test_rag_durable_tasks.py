@@ -311,8 +311,8 @@ def test_index_result_builds_terminal_progress_without_cross_topic_ordering() ->
     assert progress["message"] == "索引完成：状态 READY，共 14 个切块"
 
 
-def test_successful_promote_triggers_idempotent_review_generation() -> None:
-    """资料真正可检索后应按 materialId 触发复习生成，重复消息仍交给业务幂等检查。"""
+def test_successful_promote_does_not_trigger_review_generation() -> None:
+    """资料真正可检索后只进入学习模块，不得自动创建复习内容。"""
     material_ids: list[int] = []
 
     class ImmediateDispatcher:
@@ -329,7 +329,7 @@ def test_successful_promote_triggers_idempotent_review_generation() -> None:
     )
 
     assert writer.handle_promote_result(promote) is True
-    assert material_ids == [7]
+    assert material_ids == []
 
 
 def test_failed_promote_does_not_trigger_review_generation() -> None:
@@ -353,8 +353,8 @@ def test_failed_promote_does_not_trigger_review_generation() -> None:
     assert material_ids == []
 
 
-def test_promote_result_does_not_wait_for_review_llm_generation() -> None:
-    """LangExtract/复习 LLM 必须在独立线程池执行，不能阻塞 Kafka promote offset。"""
+def test_promote_result_never_submits_review_llm_generation() -> None:
+    """即使传入旧 dispatcher，promote 也不得再提交复习模型调用。"""
     started = threading.Event()
     release = threading.Event()
 
@@ -373,7 +373,7 @@ def test_promote_result_does_not_wait_for_review_llm_generation() -> None:
         assert writer.handle_promote_result(promote) is True
         elapsed = time.perf_counter() - begin
         assert elapsed < 0.2
-        assert started.wait(0.5)
+        assert not started.wait(0.05)
     finally:
         release.set()
         dispatcher.close()

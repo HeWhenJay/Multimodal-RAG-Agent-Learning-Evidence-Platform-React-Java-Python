@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 import hashlib
 import json
@@ -27,6 +28,7 @@ from app.review.knowledge_extractor import (
     answer_is_grounded,
     clean_review_evidences,
     deduplicate_evidences,
+    review_llm_model,
     split_review_evidence_segments,
 )
 from app.review.missing_knowledge import MissingKnowledgeExtractor
@@ -137,34 +139,13 @@ class ReviewService:
         self.card_rewriter = card_rewriter or CardRewriter()
 
     def sync(self, user_id: str, limit: int = 1) -> ReviewSyncResult:
-        """按索引版本扫描尚未同步的资料，每条资料独立完成分类。"""
-        # 同步是含 LLM 的前台请求；单次只处理一份，避免串行模型调用造成网关超时。
-        bounded_limit = 1
-        with self.repository.transaction() as transaction:
-            candidates = transaction.list_sync_candidates(user_id, bounded_limit)
-        generated_cards = 0
-        skipped = 0
-        failed = 0
-        for material in candidates:
-            try:
-                result = self._generate(material, user_id, force=False)
-                if result is None:
-                    # 另一实例正在处理同一资料，下一轮版本扫描会读取最终状态。
-                    continue
-                if result.status == "GENERATED":
-                    generated_cards += result.cardCount
-                elif result.status == "SKIPPED":
-                    skipped += 1
-                else:
-                    failed += 1
-            except Exception:
-                failed += 1
-                logger.exception("自动同步学习资料复习卡片失败，materialId=%s", material.id)
+        """旧批量同步入口保留兼容，但不再扫描或生成任何复习内容。"""
+        _ = user_id, limit
         return ReviewSyncResult(
-            processedMaterialCount=len(candidates),
-            generatedCardCount=generated_cards,
-            skippedMaterialCount=skipped,
-            failedMaterialCount=failed,
+            processedMaterialCount=0,
+            generatedCardCount=0,
+            skippedMaterialCount=0,
+            failedMaterialCount=0,
         )
 
     def generate_material(
@@ -178,8 +159,11 @@ class ReviewService:
         with self.repository.transaction() as transaction:
             material = transaction.find_material(material_id, user_id)
             excluded = transaction.is_material_excluded(material_id, user_id)
+            current = transaction.find_review_material(material_id, user_id)
         if material is None:
             raise BusinessError("学习资料不存在")
+        if current is None:
+            raise BusinessError("请先在学习模块选择知识点并确认加入复习")
         if excluded:
             raise BusinessError("该资料已从复习中心移除")
         result = self._generate(
@@ -209,6 +193,8 @@ class ReviewService:
             current = transaction.find_review_material(material_id, user_id)
         if material is None:
             raise BusinessError("学习资料不存在")
+        if current is None:
+            raise BusinessError("请先在学习模块选择知识点并确认加入复习")
         if excluded:
             raise BusinessError("该资料已从复习中心移除")
         if material.material_status not in {"READY", "PARTIAL"}:
@@ -263,12 +249,9 @@ class ReviewService:
         return material_response(record)
 
     def generate_indexed_material(self, material_id: int) -> ReviewMaterial | None:
-        """在 RAG worker 确认索引终态后，按资料真实归属幂等生成复习卡片。"""
-        with self.repository.transaction() as transaction:
-            material = transaction.find_material_by_id(material_id)
-        if material is None or material.material_status not in {"READY", "PARTIAL"}:
-            return None
-        return self._generate(material, material.user_id, force=False)
+        """兼容旧 worker 调用；RAG 入库不再创建复习内容。"""
+        _ = material_id
+        return None
 
     def supplement_missing_knowledge(
         self,
@@ -725,6 +708,15 @@ class ReviewService:
             reviewedCardCount=reviewed_card_count,
             materials=list(grouped.values()),
         )
+
+    def list_pending_review_cards(self, user_id: str) -> list[ReviewCard]:
+        """返回所有未通过自动门禁、等待用户逐张决定的完整候选。"""
+        now = as_utc(self.now_provider())
+        with self.repository.transaction() as transaction:
+            cards = transaction.list_pending_review_cards(user_id)
+            settings = transaction.get_or_create_settings(user_id)
+        scheduler = FsrsReviewScheduler(settings.desired_retention)
+        return [card_response(card, scheduler, now, include_answer=True) for card in cards]
 
     def preview_card_rewrite(
         self,
@@ -1221,6 +1213,16 @@ class ReviewService:
             raise BusinessError("复习卡片不存在")
         return card_response(updated, FsrsReviewScheduler(settings.desired_retention), now, include_answer=True)
 
+    def accept_card_quality(self, card_id: int, user_id: str) -> ReviewCard:
+        """记录用户保留决定；同资料最后一张确认后自动进入正常复习状态。"""
+        now = as_utc(self.now_provider())
+        with self.repository.transaction() as transaction:
+            updated = transaction.accept_card_quality(card_id, user_id)
+            settings = transaction.get_or_create_settings(user_id)
+        if updated is None:
+            raise BusinessError("待确认复习卡片不存在")
+        return card_response(updated, FsrsReviewScheduler(settings.desired_retention), now, include_answer=True)
+
     def delete_card(self, card_id: int, user_id: str) -> ReviewDeletionResult:
         """软停用卡片并保留评分日志，以来源键阻止后续重新生成。"""
         with self.repository.transaction() as transaction:
@@ -1256,6 +1258,8 @@ class ReviewService:
             card = transaction.find_card_for_update(card_id, user_id)
             if card is None:
                 raise BusinessError("复习卡片不存在")
+            if card.quality_status == "NEEDS_REVIEW":
+                raise BusinessError("请先保留或重新生成这张待确认卡片，再开始复习评分")
             if as_utc(card.due_at) > reviewed_at:
                 raise BusinessError("复习卡片尚未到期")
             today_start, tomorrow_start = local_day_bounds(reviewed_at, settings.timezone)
@@ -1376,7 +1380,7 @@ class ReviewService:
                     category=None,
                     summary=None,
                     status="FAILED",
-                    reason="资料暂无可用 evidence，无法调用 gpt-5.6-terra 生成复习内容",
+                    reason=f"资料暂无可用 evidence，无法调用 {review_llm_model()} 生成复习内容",
                     extractor=f"failed:{REVIEW_CARD_PROMPT_VERSION}",
                     cards=[],
                     generation_attempts=0,
@@ -1405,17 +1409,36 @@ class ReviewService:
                         else self.extractor.extract(context, evidences)
                     )
             except ReviewManualReviewRequired as exc:
-                return self._save_generation(
-                    material,
-                    is_learning_content=True,
-                    category=None,
-                    summary=None,
-                    status="NEEDS_REVIEW",
-                    reason=str(exc),
-                    extractor=f"failed:{REVIEW_CARD_PROMPT_VERSION}",
-                    cards=[],
+                if exc.last_valid_result is None:
+                    return self._save_generation(
+                        material,
+                        is_learning_content=True,
+                        category=None,
+                        summary=None,
+                        status="NEEDS_REVIEW",
+                        reason=str(exc),
+                        extractor=f"failed:{REVIEW_CARD_PROMPT_VERSION}",
+                        cards=[],
+                        generation_attempts=exc.attempts,
+                        quality_feedback=list(exc.quality_feedback),
+                    )
+                extraction = replace(
+                    exc.last_valid_result,
                     generation_attempts=exc.attempts,
-                    quality_feedback=list(exc.quality_feedback),
+                    quality_feedback=tuple(
+                        dict.fromkeys([*exc.last_valid_result.quality_feedback, *exc.quality_feedback])
+                    ),
+                    knowledge_points=tuple(
+                        replace(
+                            point,
+                            quality_status="NEEDS_REVIEW",
+                            quality_feedback=tuple(
+                                dict.fromkeys([*point.quality_feedback, *exc.quality_feedback])
+                            )[:80],
+                        )
+                        for point in exc.last_valid_result.knowledge_points
+                    ),
+                    needs_manual_review=True,
                 )
             except ReviewExtractionError as exc:
                 # 失败只保存诊断，Repository 会保留上一个已经发布的可用版本。
@@ -1489,12 +1512,18 @@ class ReviewService:
                     ),
                     fsrs_card_json=scheduler.new_card_json(now),
                     due_at=now,
+                    quality_status=point.quality_status,
+                    quality_feedback=point.quality_feedback,
                 )
                 for point in extraction.knowledge_points
-                if point.evidence_refs
             ]
-            status = "GENERATED" if cards else "FAILED"
-            reason = extraction.reason if cards else "知识点未包含有效 evidence 引用"
+            pending_count = sum(card.quality_status == "NEEDS_REVIEW" for card in cards)
+            status = "NEEDS_REVIEW" if cards and pending_count else "GENERATED" if cards else "FAILED"
+            reason = (
+                f"已生成 {len(cards)} 张卡片，其中 {pending_count} 张等待用户决定保留或重新生成"
+                if pending_count
+                else extraction.reason if cards else "模型没有返回可供用户判断的卡片"
+            )
             return self._save_generation(
                 material,
                 is_learning_content=True,
@@ -1597,6 +1626,8 @@ def card_response(
         reviewCount=record.review_count,
         lapseCount=record.lapse_count,
         isUserEdited=record.source_key.startswith("custom:"),
+        qualityStatus=record.quality_status,
+        qualityFeedback=list(record.quality_feedback),
         updatedAt=record.updated_at,
     )
 

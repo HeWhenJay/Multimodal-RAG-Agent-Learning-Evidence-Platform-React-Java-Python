@@ -8,14 +8,18 @@ import pytest
 
 from app.review.knowledge_extractor import (
     KnowledgePointExtractor,
+    KnowledgePoint,
     LearningMaterialContext,
     REVIEW_LLM_BASE_URL,
     REVIEW_LLM_MODEL,
     REVIEW_LLM_REASONING_EFFORT,
     ReviewExtractionError,
+    foreign_video_needs_translation,
+    translated_review_evidences,
     answer_is_grounded,
     canonical_source_question_key,
     clean_content_text,
+    deduplicate_segmented_points,
     clean_section_name,
     classify_learning_content,
     best_matching_source_question,
@@ -55,6 +59,16 @@ def isolate_review_llm_process_environment(monkeypatch: pytest.MonkeyPatch) -> N
         "REVIEW_LLM_FALLBACK_ENABLED",
         "REVIEW_LLM_FALLBACK_MODEL",
         "REVIEW_LLM_FALLBACK_BASE_URL",
+        "GPT_DEEPSEEK_API_KEY",
+        "GPT_DEEPSEEK_BASE_URL",
+        "GPT_DEEPSEEK_MODEL",
+        "GPT_DEEPSEEK_REASONING_EFFORT",
+        "GPT_DEEPSEEK_THINKING_ENABLED",
+        "GPT_DEEPSEEK_CREDENTIALS_FILE",
+        "GPT_DEEPSEEK_FALLBACK_ENABLED",
+        "GPT_DEEPSEEK_FALLBACK_MODEL",
+        "GPT_DEEPSEEK_FALLBACK_BASE_URL",
+        "GPT_DEEPSEEK_FALLBACK_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -137,7 +151,7 @@ def test_local_provider_is_rejected_even_when_evidence_is_valid(monkeypatch: pyt
 
 
 def test_model_extractor_uses_one_centralized_prompt_call_per_material(monkeypatch: pytest.MonkeyPatch) -> None:
-    """一份资料只调用一次复习中转，并固定本机模型、地址与最高思考强度。"""
+    """一份资料只调用一次复习中转，并固定集中模型、地址与中等思考强度。"""
     calls: list[dict] = []
     clients: list[dict] = []
     payload = valid_payload()
@@ -178,7 +192,7 @@ def test_model_extractor_uses_one_centralized_prompt_call_per_material(monkeypat
         }
     ]
     assert calls[0]["model"] == REVIEW_LLM_MODEL == "gpt-5.6-terra"
-    assert calls[0]["reasoning_effort"] == REVIEW_LLM_REASONING_EFFORT == "max"
+    assert calls[0]["reasoning_effort"] == REVIEW_LLM_REASONING_EFFORT == "medium"
     assert calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
     assert "temperature" not in calls[0]
     assert calls[0]["messages"][0]["content"] == review_card_system_prompt()
@@ -467,8 +481,8 @@ def test_online_langextract_candidates_are_required_by_generation_and_gate(
     ]
 
 
-def test_langextract_candidate_missing_from_cards_triggers_repair() -> None:
-    """模型遗漏已定位候选时必须进入修复，不能静默发布不完整卡片。"""
+def test_langextract_candidate_missing_marks_generated_card_for_user_review() -> None:
+    """模型遗漏已定位候选时保留已生成卡片，并交给用户逐张决定。"""
     extractor = KnowledgePointExtractor(provider="deepseek", langextract_enabled=False)
     source_evidence = evidence(
         "material-12-7",
@@ -488,19 +502,77 @@ def test_langextract_candidate_missing_from_cards_triggers_repair() -> None:
         ],
     }
 
-    with pytest.raises(ReviewExtractionError) as raised:
-        extractor._validate_model_result(
-            LearningMaterialContext(12, "Kafka 高可用课程", "mp4"),
-            [source_evidence],
-            valid_payload(),
-            curator_context=curator_context,
-        )
+    result = extractor._validate_model_result(
+        LearningMaterialContext(12, "Kafka 高可用课程", "mp4"),
+        [source_evidence],
+        valid_payload(),
+        curator_context=curator_context,
+    )
 
-    assert any("LangExtract 候选知识覆盖不足" in item for item in raised.value.diagnostics)
+    assert result.needs_manual_review is True
+    assert result.knowledge_points[0].quality_status == "NEEDS_REVIEW"
+    assert any("LangExtract 候选知识覆盖不足" in item for item in result.quality_feedback)
 
 
-def test_extractor_retries_with_quality_feedback_and_user_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    """首轮门禁失败时，复习图会把诊断和人工说明送入下一轮 Prompt。"""
+def test_unknown_langextract_candidate_marks_card_for_review_without_crashing() -> None:
+    """未知知识单元 ID 是单卡诊断，不应让整份资料生成因 KeyError 失败。"""
+    source_evidence = evidence(
+        "material-12-7",
+        "ISR",
+        "ISR 保存与 Leader 保持同步的副本集合，Leader 故障后会优先从 ISR 中选举新 Leader。",
+    )
+    payload = valid_payload()
+    payload["cards"][0]["knowledgeUnitIds"] = ["KU-unknown"]
+    curator_context = {
+        "status": "COMPLETED",
+        "knowledgeUnits": [
+            {
+                "knowledgeUnitId": "KU-1",
+                "text": "ISR 保存与 Leader 保持同步的副本集合",
+                "topic": "ISR",
+                "knowledgeType": "定义",
+                "evidenceIds": [source_evidence.evidenceId],
+            }
+        ],
+    }
+
+    result = KnowledgePointExtractor(provider="deepseek", langextract_enabled=False)._validate_model_result(
+        LearningMaterialContext(12, "Kafka 高可用课程", "mp4"),
+        [source_evidence],
+        payload,
+        curator_context=curator_context,
+    )
+
+    assert result.needs_manual_review is True
+    assert result.knowledge_points[0].quality_status == "NEEDS_REVIEW"
+    assert any("不存在的 LangExtract 候选" in item for item in result.knowledge_points[0].quality_feedback)
+
+
+def test_segmented_dedup_prefers_later_passed_card_over_pending_duplicate() -> None:
+    """同题分段候选应保留通过门禁的版本，不能由前段坏候选抢占。"""
+    reference = evidence("segment-2", "ISR", "ISR 是与 Leader 保持同步的副本集合。")
+    pending = KnowledgePoint(
+        "segment-pending",
+        "ISR 是什么？",
+        "待确认答案",
+        None,
+        (),
+        quality_status="NEEDS_REVIEW",
+        quality_feedback=("缺少 evidence 引用",),
+    )
+    passed = KnowledgePoint(
+        "segment-passed",
+        "ISR 是什么？",
+        "ISR 是与 Leader 保持同步的副本集合。",
+        "回忆同步副本范围",
+        (reference,),
+    )
+
+    assert deduplicate_segmented_points([pending, passed]) == [passed]
+
+
+def test_extractor_returns_failed_card_with_quality_feedback_and_user_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单卡门禁失败不再重试整批，而是保留候选和人工说明供用户判断。"""
     calls: list[dict] = []
     first = valid_payload()
     first["cards"][0]["answer"] = "ISR 采用量子退火算法预测消费者扩缩容。"
@@ -528,10 +600,11 @@ def test_extractor_retries_with_quality_feedback_and_user_context(monkeypatch: p
         user_feedback="只关注视频原文明确讲到的 Kafka 副本机制。",
     )
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "用户补充说明" in calls[0]["messages"][1]["content"]
-    assert "answer" in calls[1]["messages"][1]["content"]
-    assert result.generation_attempts == 2
+    assert result.generation_attempts == 1
+    assert result.needs_manual_review is True
+    assert result.knowledge_points[0].quality_status == "NEEDS_REVIEW"
     assert result.quality_feedback
 
 
@@ -924,9 +997,61 @@ def test_quality_gate_keeps_valid_cards_when_other_cards_are_invalid() -> None:
         payload,
     )
 
-    assert len(result.knowledge_points) == 1
+    assert len(result.knowledge_points) == 2
     assert result.knowledge_points[0].question == payload["cards"][0]["question"]
+    assert result.knowledge_points[0].quality_status == "PASSED"
+    assert result.knowledge_points[1].quality_status == "NEEDS_REVIEW"
+    assert result.needs_manual_review is True
     assert any("卡片 2" in item for item in result.quality_feedback)
+
+
+def test_only_foreign_language_learning_videos_trigger_translation() -> None:
+    """英文授课视频进入翻译节点，中文视频与普通文档保持原流程。"""
+    english = evidence(
+        "video-en-1",
+        "Replication",
+        "Kafka replication keeps multiple copies of each partition. The leader handles requests and followers copy records so another replica can take over after a failure.",
+    )
+    chinese = evidence(
+        "video-zh-1",
+        "副本机制",
+        "Kafka 的副本机制会保存分区的多个副本，Leader 负责处理请求，Follower 持续同步记录，从而在故障后选出新的 Leader。",
+    )
+
+    assert foreign_video_needs_translation(LearningMaterialContext(1, "Kafka course", "mp4"), [english]) is True
+    assert foreign_video_needs_translation(LearningMaterialContext(1, "Kafka 课程", "mp4"), [chinese]) is False
+    assert foreign_video_needs_translation(LearningMaterialContext(1, "Kafka notes", "pdf"), [english]) is False
+
+
+def test_foreign_video_translation_preserves_evidence_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """翻译只替换工作副本正文，不改变原始 evidenceId 和视频定位。"""
+    source = evidence(
+        "video-en-1",
+        "Replication",
+        "Kafka replication keeps multiple copies of each partition. The leader handles requests and followers copy records so another replica can take over after a failure.",
+    )
+    extractor = KnowledgePointExtractor(provider="deepseek", langextract_enabled=False)
+    monkeypatch.setattr(
+        extractor,
+        "_request_json_completion",
+        lambda **_kwargs: {
+            "translations": [
+                {"evidenceId": "video-en-1", "text": "Kafka 副本机制为每个分区保存多个副本，Leader 处理请求，Follower 同步记录。"}
+            ]
+        },
+    )
+
+    context = extractor._translate_foreign_video(
+        LearningMaterialContext(1, "Kafka course", "mp4"),
+        [source],
+        progress_callback=None,
+    )
+    translated = translated_review_evidences([source], context)
+
+    assert context["status"] == "COMPLETED"
+    assert translated[0].evidenceId == source.evidenceId
+    assert translated[0].snippet.startswith("Kafka 副本机制")
+    assert source.snippet.startswith("Kafka replication")
 
 
 def test_empty_json_response_retries_without_spending_graph_quality_attempt(monkeypatch: pytest.MonkeyPatch) -> None:

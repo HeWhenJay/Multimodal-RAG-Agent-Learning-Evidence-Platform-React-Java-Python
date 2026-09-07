@@ -31,6 +31,8 @@ export interface ReviewCard {
   reviewCount: number;
   lapseCount: number;
   isUserEdited?: boolean;
+  qualityStatus?: 'PASSED' | 'NEEDS_REVIEW' | 'ACCEPTED';
+  qualityFeedback?: string[];
   updatedAt?: string | null;
 }
 
@@ -503,6 +505,18 @@ export function updateReviewCard(cardId: number, payload: ReviewCardUpdatePayloa
     method: 'PUT',
     headers: jsonHeaders,
     body: JSON.stringify(payload)
+  });
+}
+
+// 读取所有等待用户逐张决定的模型候选，包含答案与质量反馈。
+export function fetchPendingReviewCards(): Promise<ReviewCard[]> {
+  return request<ReviewCard[]>('/api/reviews/cards/pending-review');
+}
+
+// 用户明确保留一张未通过自动门禁的候选。
+export function keepPendingReviewCard(cardId: number): Promise<ReviewCard> {
+  return request<ReviewCard>(`/api/reviews/cards/${encodeURIComponent(String(cardId))}/keep`, {
+    method: 'POST'
   });
 }
 

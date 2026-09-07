@@ -22,7 +22,9 @@ npm run dev
 
 - 前端地址：<http://127.0.0.1:5178>
 - Python API：<http://127.0.0.1:8090>
-- 健康检查：<http://127.0.0.1:8090/health>
+- 兼容健康检查：<http://127.0.0.1:8090/health>
+- 进程存活探针：<http://127.0.0.1:8090/health/live>
+- 生产就绪探针：<http://127.0.0.1:8090/health/ready>，检查 PostgreSQL、已配置的 Redis/Kafka 与受监督 Worker
 - 数据库：PostgreSQL + pgvector，默认 `127.0.0.1:5433`
 - 原始文件：本地目录或阿里 OSS；Kafka 仅在需要高吞吐索引时启用。
 
@@ -33,9 +35,9 @@ npm run dev
 - 多模态资料入库：文本、PDF、Office 文档、图片、字幕与视频；PDF 优先 MinerU，失败时走本地降级解析。
 - 可追溯 RAG：结构化解析、递归切块、文档/章节摘要、元数据隔离、BM25 与 pgvector 向量召回、Multi-Query、RRF/RAG-Fusion、重排和 evidence 引用。
 - 间隔复习：以用户上传资料为 group，自动识别八股、面经、课程与技术讲解；LangExtract 从完整资料发现陈述式与问答式知识单元，卡片数量不设固定上限，按主动回忆边界合并重复事实并保留 evidence 门禁。
-- 复习质量闭环：独立 LangGraph 按 Planner → LangExtract Curator → Actor → 单卡 Observer → 多卡 Observer → 保存运行；多卡 Observer 只输出结构化合并计划，`merge_repair` 只改点名卡片组，再回到单卡 Observer 复查，最多默认 4 个合并轮次并用候选指纹检测无进展，安全失败转为 `NEEDS_REVIEW`。
+- 复习质量闭环：独立 LangGraph 按 Planner → LangExtract Curator → Actor → 单卡 Observer → 多卡 Observer → 保存运行；单卡门禁只标注质量，不丢弃模型候选，未通过卡片由用户逐张决定保留或重新生成，合格卡片不受同批坏卡影响。
 - 复习文件夹：文档可拖拽或批量移入文件夹；归档后从主页面隐藏，在文件夹内逐文档查看、揭示、评分，也可移出文件夹恢复主页面展示。
-- Prompt 与证据边界：复习 Prompt 集中在 `ai-python/prompts/review.py`；摘要、问题、答案和提示默认由 `gpt-5.6-terra` 基于当前 evidence 生成，本地只做过滤、结构校验和忠实度门禁，不生成内容降级结果。
+- Prompt 与证据边界：复习 Prompt 集中在 `ai-python/prompts/review.py`；GPT/DeepSeek 连接集中在本机忽略的 `ai-python/config/gpt-deepseek.local.yml`，默认优先使用 `gpt-5.6-terra` 与 `medium` 思考强度。
 - 耐久任务：资料索引、查询任务、Agent 任务和复习生成请求都先写入 PostgreSQL，再由 worker 原子领取；进程重启后可恢复，不依赖 Web 请求进程存活。
 - Agent 工作台：支持在未分类或指定文件夹创建空白 `DRAFT` 会话、在同一 `taskId/threadId` 上多轮续聊、历史消息分页、LangGraph PAE/ReAct、受控工具、记忆、审批、撤销、事件投影与 SSE。
 - 长会话上下文：使用 `tiktoken` 做本地预算，未摘要原文超过 Token 阈值后才生成滚动摘要；PostgreSQL 保存消息与摘要事实，Redis 只缓存可重建的 L2 运行态快照。
@@ -85,7 +87,7 @@ flowchart TB
     KAFKAW <--> STORE
     RAGW --> MODEL["MinerU / OCR / ASR\nEmbedding / Rerank / LLM"]
     KAFKAW --> MODEL
-    REVIEW --> REVIEW_LLM["本机 Cockpit 中转\ngpt-5.6-terra + max reasoning\nDeepSeek 故障降级"]
+    REVIEW --> REVIEW_LLM["集中模型网关\ngpt-5.6-terra\nmedium reasoning"]
     AGW --> QWEN["Qwen Agent 节点\n结构化决策 + usage 观测"]
 
     CRON -->|"可选 Outbox 发布"| KAFKA[("Kafka")]
@@ -125,10 +127,11 @@ flowchart TB
     PROMOTE --> RESULT["写回 READY / PARTIAL / FAILED\n进度、切块数、受控错误摘要"]
     RESULT --> STATUS{"索引终态"}
     STATUS --> DB[("PostgreSQL + pgvector")]
-    STATUS -->|"READY / PARTIAL"| REVIEW_SYNC["按 materialId + indexRequestVersion\n幂等触发复习生成"]
+    STATUS -->|"READY / PARTIAL"| LEARNING["学习知识整理\n摘要、原文、时间定位"]
     STATUS -->|"FAILED"| FE
-    FE -. "上传完成轮询兜底触发" .-> REVIEW_SYNC
-    REVIEW_SYNC --> REVIEW_FLOW["Terra PAE/ReAct 质量闭环\n见复习生成章节"]
+    LEARNING --> CONFIRM{"用户选择知识点并确认？"}
+    CONFIRM -->|"否"| LEARNING
+    CONFIRM -->|"是"| REVIEW_FLOW["创建复习卡片与 FSRS 状态\n见复习生成章节"]
     REVIEW_FLOW --> DB
     REVIEW_FLOW --> FE
 ```
@@ -207,7 +210,7 @@ RAG 检索设计采用 Multi-Query 扩展召回范围，查询变体先通过一
 
 ## 复习生成、文件夹与 FSRS 闭环
 
-RAG 索引进入 `READY` 或 `PARTIAL` 后，LOCAL worker 与 Kafka worker 都会按 `materialId + indexRequestVersion` 幂等触发复习生成；前端上传完成轮询也会按 `materialId` 兜底触发同一服务。生成请求先持久化为 `review.queued`，独立复习恢复 worker 默认以 16 个 I/O 线程领取排队任务，并恢复超过 20 分钟未更新的 `GENERATING` 任务。系统先做确定性的 evidence 清洗和学习内容过滤，只有通过过滤的资料才交给独立复习 LangGraph，面向用户的摘要、问题、答案和提示默认由 `gpt-5.6-terra` 基于当前 evidence 生成。
+RAG 索引进入 `READY` 或 `PARTIAL` 后只进入学习模块，不自动创建复习资料、卡片或 FSRS 状态。学习工作台从 canonical evidence 整理摘要、只读原始文字、独立纠正文和视频时间定位；用户选择知识点、检查无副作用的卡片草稿并明确确认后，内容才会进入现有复习表。已有复习资料的主动补漏、改写和重新生成仍可进入耐久复习 worker，服务重启后继续恢复。
 
 ### Terra PAE/ReAct 生成质量闭环
 
@@ -216,7 +219,10 @@ flowchart TB
     INDEXED["索引 READY / PARTIAL"] --> CLEAN["evidence 去重、噪声清洗\n本地学习内容过滤"]
     CLEAN --> LEARNING{"是否为可复习资料"}
     LEARNING -->|"否"| SKIPPED["SKIPPED\n不调用模型"]
-    LEARNING -->|"是"| CONFIG{"Terra 配置与 evidence\n是否可执行"}
+    LEARNING -->|"是"| TRANSLATE{"非中文授课视频？"}
+    TRANSLATE -->|"是"| ZH_EVIDENCE["translation node\n逐条翻译为中文\n保留 evidenceId 与时间定位"]
+    TRANSLATE -->|"否"| CONFIG
+    ZH_EVIDENCE --> CONFIG{"Terra 配置与 evidence\n是否可执行"}
     CONFIG -->|"否"| FAILED["FAILED\n保存可诊断原因"]
     CONFIG -->|"是"| QUESTIONS["提取原始问题清单\n准备完整 evidence"]
     QUESTIONS --> PLANNER["planner\n固定目标、覆盖范围和完成标准"]
@@ -225,21 +231,17 @@ flowchart TB
     GROUND --> ACTOR["actor\ngpt-5.6-terra 生成唯一 JSON"]
     ACTOR --> OBSERVER["observer\n单卡质量门禁\n问题、hint、sourceQuestion(s)\nevidenceId 与逐论断忠实度"]
     OBSERVER -->|"通过"| MULTI["multi_card_observer\n只输出结构化合并计划\n不直接改卡"]
-    OBSERVER -->|"拒绝"| REPAIR["repair\n整理逐项中文诊断并写入下一轮 Prompt"]
+    OBSERVER -->|"部分未通过"| CARD_REVIEW["NEEDS_REVIEW\n保留全部候选与逐卡原因"]
     MULTI -->|"通过"| GENERATED["GENERATED\n持久化卡片并继承或初始化 FSRS"]
     MULTI -->|"需要合并"| PLAN["merge plan\ncardIndexes / parentTopic / reason\ntargetQuestion / hintTopics\nknowledgeUnitIds、evidenceIds、claims 并集"]
     PLAN --> MERGE["merge_repair\n只改点名合并组\n保留原问题覆盖与全部 evidence"]
     MERGE --> OBSERVER
-    MULTI -->|"无进展、异常或轮次耗尽"| MERGE_MANUAL["human_review\nNEEDS_REVIEW\n保留最后有效候选与旧卡片"]
-    MERGE_MANUAL --> FEEDBACK
-    REPAIR --> BUDGET{"模型尝试预算是否耗尽"}
-    BUDGET -->|"否"| ACTOR
-    BUDGET -->|"是"| MANUAL["human_review\nNEEDS_REVIEW"]
-    MANUAL --> FEEDBACK["用户查看失败原因\n补充说明后重新生成"]
-    FEEDBACK --> PLANNER
+    MULTI -->|"无进展、异常或轮次耗尽"| CARD_REVIEW
+    CARD_REVIEW --> DECISION["用户逐张决定\n保留此卡 / 重新生成此卡"]
+    DECISION --> GENERATED
 ```
 
-LangExtract Curator 在一轮图中只运行一次，Actor 的质量 Repair 会复用同一候选上下文；多卡 Observer 只负责提出合并计划，Merge Repair 完成确定性并集校验后必须重新经过单卡 Observer。默认每轮最多 8 个并发复习模型请求、整个进程也限制为 8，避免多资料叠加后无界扩张。LangGraph 固定使用 `recursion_limit=999` 作为多节点循环的总步数兜底；它不代表会调用模型 999 次。`REVIEW_GENERATION_MAX_ATTEMPTS` 控制 Actor 卡片生成的真实模型预算，`REVIEW_GENERATION_MAX_MERGE_ROUNDS` 控制独立合并轮次，默认 4、范围为 1-12；两套预算相互独立。合并结果必须保留 knowledge unit、原始问题覆盖、evidence 和原答案论断并集，连续候选指纹无变化即安全停止。尝试或合并轮次耗尽后保存 `generationAttempts` 与 `qualityFeedback`，转入 `NEEDS_REVIEW` 并停止后台自动重试；用户补充说明后才开始新一轮图执行。
+LangExtract Curator 在一轮图中只运行一次。单卡 Observer 会为每张卡片保存 `PASSED` 或 `NEEDS_REVIEW` 以及具体诊断；只要模型返回了可展示的卡片，就不会因同批其他卡片失败而整批丢弃。用户可逐张保留或进入 LLM 对比改写，最后一张待确认卡处理完成后，资料自动转为 `GENERATED` 并进入正常 FSRS 队列。多卡 Observer 与 Merge Repair 仍用于全部卡片通过单卡门禁后的粒度合并。
 
 ### 文件夹归档与文件夹内复习
 
@@ -470,8 +472,9 @@ Python 从 `ai-python/config/application.yml` 加载非敏感默认值，并允�
 | `RAG_DOUYIN_MCP_ENABLED` | 启用抖音 MCP 转写路线；默认 `true` |
 | `RAG_DOUYIN_TRANSCRIPT_POLL_INTERVAL_SECONDS` | 抖音转写任务轮询间隔；默认 `5` 秒 |
 | `RAG_DOUYIN_TRANSCRIPT_MAX_WAIT_SECONDS` | 单次抖音转写最大等待时间；默认 `900` 秒 |
-| `REVIEW_LLM_API_KEY` | 复习摘要、知识单元发现和卡片生成使用的本机中转密钥；不继承通用 RAG 模型配置 |
-| `DEEPSEEK_API_KEY` | 可选的复习降级密钥；本机中转连接、超时或 OpenAI API 错误时才直连 DeepSeek |
+| `GPT_DEEPSEEK_CREDENTIALS_FILE` | GPT/DeepSeek 集中凭据文件；运行时只读取地址与密钥，不输出文件内容 |
+| `GPT_DEEPSEEK_MODEL` | GPT/DeepSeek 首选模型，默认 `gpt-5.6-terra` |
+| `GPT_DEEPSEEK_REASONING_EFFORT` | 集中思考强度，默认 `medium` |
 | `REVIEW_EXTRACTION_TIMEOUT_SECONDS` | 单次 Cockpit 复习模型等待窗口，默认 `615` 秒，覆盖两次流打开、空闲窗口和余量 |
 | `REVIEW_COCKPIT_REQUEST_RETRIES` | Terra 在降级 DeepSeek 前重新请求 Cockpit 的次数，默认 `1` |
 | `REVIEW_COCKPIT_RETRY_BASE_DELAY_MS` | Cockpit 首次重试退避，默认 `300` 毫秒；最大值由 `REVIEW_COCKPIT_RETRY_MAX_DELAY_MS=1500` 限制 |
@@ -575,6 +578,7 @@ $env:VITE_AGENT_ONLINE_BENCHMARK_UI='true'
 - [纯 Python FastAPI 后端迁移计划](docs/architecture/python-backend-migration-plan.md)
 - [RAG 架构说明](docs/architecture/rag-architecture.md)
 - [RAG 接口契约](docs/api/rag.md)
+- [学习知识整理接口契约](docs/api/learning.md)
 - [学习复习接口契约](docs/api/review.md)
 - [FSRS 复习排程设计](docs/architecture/learning-review-scheduling.md)
 - [复习卡片 PAE/ReAct 生成图](docs/architecture/review-pae-react-generation.md)

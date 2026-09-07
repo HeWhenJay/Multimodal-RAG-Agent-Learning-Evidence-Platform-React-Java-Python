@@ -8,6 +8,7 @@ from openai import OpenAI
 from pydantic import ValidationError
 
 from app.core.io_concurrency import run_llm_io
+from app.core.gpt_deepseek_config import load_gpt_deepseek_settings
 from app.schemas.resume_template import (
     ResumeContentPatch,
     ResumePatchEvidence,
@@ -134,7 +135,7 @@ def choose_provider(provider: str) -> str:
         return "dashscope"
     if provider == "local":
         return "local"
-    if os.getenv("OPENAI_API_KEY"):
+    if load_gpt_deepseek_settings().api_key:
         return "openai"
     if os.getenv("DASHSCOPE_API_KEY"):
         return "dashscope"
@@ -143,27 +144,31 @@ def choose_provider(provider: str) -> str:
 
 def generate_with_openai_structured_outputs(request: ResumePatchGenerationRequest, schema: dict[str, Any]) -> list[ResumeContentPatch]:
     """调用 OpenAI Structured Outputs，强制模型返回 JSON Schema 补丁。"""
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    response = run_llm_io(
-        lambda: client.chat.completions.create(
-            model=os.getenv("OPENAI_RESUME_PATCH_MODEL", os.getenv("OPENAI_MODEL", "gpt-4.1-mini")),
-            temperature=0.2,
-            messages=[
-                {
-                    "role": "system",
-                    "content": resume_patch_system_prompt(strict=True),
-                },
-                {"role": "user", "content": build_generation_prompt(request)},
-            ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": SCHEMA_NAME,
-                    "schema": schema,
-                    "strict": True,
-                },
+    settings = load_gpt_deepseek_settings()
+    client = OpenAI(api_key=settings.api_key, base_url=settings.base_url)
+    request_options: dict[str, Any] = {
+        "model": settings.model,
+        "reasoning_effort": settings.reasoning_effort,
+        "messages": [
+            {
+                "role": "system",
+                "content": resume_patch_system_prompt(strict=True),
             },
-        )
+            {"role": "user", "content": build_generation_prompt(request)},
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": SCHEMA_NAME,
+                "schema": schema,
+                "strict": True,
+            },
+        },
+    }
+    if settings.thinking_enabled:
+        request_options["extra_body"] = {"thinking": {"type": "enabled"}}
+    response = run_llm_io(
+        lambda: client.chat.completions.create(**request_options)
     )
     content = response.choices[0].message.content or "{}"
     return parse_patch_payload(content)

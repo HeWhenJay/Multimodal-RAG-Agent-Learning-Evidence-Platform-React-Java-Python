@@ -1,5 +1,6 @@
 """复习公开路由、认证归属与参数校验测试。"""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Event
 import time
@@ -7,9 +8,10 @@ import time
 from fastapi.testclient import TestClient
 
 from app.api.auth import get_auth_service
-from app.api.review import get_review_service
+from app.api.review import get_card_rewrite_task_repository, get_review_service
 from app.auth.service import AuthBusinessError
 from app.main import app
+from app.review.card_rewrite_tasks import CardRewriteTaskRecord
 from app.schemas.auth import AuthUserResponse
 from app.schemas.review import (
     ReviewCard,
@@ -47,6 +49,107 @@ from app.schemas.review import (
 NOW = datetime(2026, 8, 1, 1, 0, tzinfo=timezone.utc)
 
 
+class FakePersistentCardRewriteTaskRepository:
+    """共享同一 backing store，模拟 API 进程重建后的 PostgreSQL 状态。"""
+
+    def __init__(
+        self,
+        tasks: dict[str, CardRewriteTaskRecord] | None = None,
+        invalidated: set[str] | None = None,
+    ) -> None:
+        self.tasks = tasks if tasks is not None else {}
+        self.invalidated = invalidated if invalidated is not None else set()
+
+    def enqueue(self, *, task_id, card_id, user_id, instruction, mode, progress):
+        if card_id != 81 or user_id != "42":
+            return None
+        active = next(
+            (
+                task
+                for task in reversed(list(self.tasks.values()))
+                if task.card_id == card_id and task.user_id == user_id and task.status in {"QUEUED", "RUNNING"}
+            ),
+            None,
+        )
+        if active and active.instruction == instruction and active.mode == mode:
+            return active
+        if active:
+            self.tasks[active.task_id] = replace(
+                active,
+                status="FAILED",
+                error="已提交新的改写要求，本任务结果不再使用",
+                updated_at=NOW,
+            )
+        task = CardRewriteTaskRecord(
+            task_id=task_id,
+            card_id=card_id,
+            user_id=user_id,
+            instruction=instruction,
+            mode=mode,
+            status="QUEUED",
+            progress=progress,
+            result=None,
+            error=None,
+            attempt_count=0,
+            locked_by=None,
+            lease_until=None,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        self.tasks[task_id] = task
+        return task
+
+    def get_latest(self, card_id, user_id):
+        return next(
+            (
+                task
+                for task in reversed(list(self.tasks.values()))
+                if task.card_id == card_id
+                and task.user_id == user_id
+                and task.task_id not in self.invalidated
+            ),
+            None,
+        )
+
+    def get(self, task_id, card_id, user_id):
+        task = self.tasks.get(task_id)
+        return task if task and task.card_id == card_id and task.user_id == user_id else None
+
+    def invalidate(self, card_id, user_id, progress, error):
+        matched = False
+        for task_id, task in list(self.tasks.items()):
+            if task.card_id != card_id or task.user_id != user_id or task_id in self.invalidated:
+                continue
+            self.invalidated.add(task_id)
+            self.tasks[task_id] = replace(
+                task,
+                status="FAILED" if task.status in {"QUEUED", "RUNNING"} else task.status,
+                progress=progress if task.status in {"QUEUED", "RUNNING"} else task.progress,
+                error=error if task.status in {"QUEUED", "RUNNING"} else task.error,
+                updated_at=NOW,
+            )
+            matched = True
+        return matched
+
+    def succeed(self, task_id: str, result: ReviewCardRewritePreview) -> None:
+        task = self.tasks[task_id]
+        self.tasks[task_id] = replace(
+            task,
+            status="SUCCEEDED",
+            progress={
+                "stageCode": "rewrite.card.completed",
+                "stageLabel": "对比生成完成",
+                "message": "修改前后对比已生成，请确认后再应用",
+                "status": "SUCCEEDED",
+                "percent": 100,
+                "createdAt": NOW,
+                "events": [],
+            },
+            result=result.model_dump(mode="json"),
+            updated_at=NOW,
+        )
+
+
 class StaticAuthService:
     """向公开路由提供固定登录用户。"""
 
@@ -55,6 +158,15 @@ class StaticAuthService:
         if token != "review-token":
             raise AuthBusinessError("登录状态已失效")
         return AuthUserResponse(id=42, account="review-user", displayName="复习用户", role="USER")
+
+
+class OtherUserAuthService:
+    """提供另一个已登录用户，验证任务 owner 隔离。"""
+
+    def current_user(self, token: str | None) -> AuthUserResponse:
+        if token != "review-token":
+            raise AuthBusinessError("登录状态已失效")
+        return AuthUserResponse(id=43, account="other-user", displayName="其他用户", role="USER")
 
 
 class StubReviewService:
@@ -447,6 +559,7 @@ def test_review_routes_keep_result_contract_and_authenticated_owner() -> None:
     service = StubReviewService()
     app.dependency_overrides[get_auth_service] = StaticAuthService
     app.dependency_overrides[get_review_service] = lambda: service
+    app.dependency_overrides[get_card_rewrite_task_repository] = FakePersistentCardRewriteTaskRepository
     client = TestClient(app)
     headers = {"Authorization": "Bearer review-token"}
     try:
@@ -562,25 +675,15 @@ def test_missing_knowledge_task_returns_immediately_and_can_be_reopened() -> Non
         app.dependency_overrides.clear()
 
 
-def test_card_rewrite_task_runs_in_background_and_restores_comparison() -> None:
-    """单卡片改写提交不能等待 LLM，完成后可按最近任务恢复对比。"""
-
-    class BlockingCardRewriteService(StubReviewService):
-        """用事件模拟耗时模型，验证 HTTP 请求先于模型完成返回。"""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.rewrite_started = Event()
-            self.rewrite_release = Event()
-
-        def preview_card_rewrite(self, card_id: int, payload, user_id: str) -> ReviewCardRewritePreview:
-            self.rewrite_started.set()
-            self.rewrite_release.wait(3)
-            return super().preview_card_rewrite(card_id, payload, user_id)
-
-    service = BlockingCardRewriteService()
+def test_card_rewrite_task_is_idempotent_owner_scoped_and_restored_after_api_restart() -> None:
+    """API 只入队；相同请求复用，换仓储实例后仍能恢复 PostgreSQL 快照。"""
+    service = StubReviewService()
+    tasks: dict[str, CardRewriteTaskRecord] = {}
+    invalidated: set[str] = set()
+    first_repository = FakePersistentCardRewriteTaskRepository(tasks, invalidated)
     app.dependency_overrides[get_auth_service] = StaticAuthService
     app.dependency_overrides[get_review_service] = lambda: service
+    app.dependency_overrides[get_card_rewrite_task_repository] = lambda: first_repository
     client = TestClient(app)
     headers = {"Authorization": "Bearer review-token"}
     try:
@@ -594,8 +697,8 @@ def test_card_rewrite_task_runs_in_background_and_restores_comparison() -> None:
         assert created.status_code == 200
         task = created.json()["data"]
         assert task["cardId"] == 81
-        assert task["status"] in {"QUEUED", "RUNNING"}
-        assert service.rewrite_started.wait(1)
+        assert task["status"] == "QUEUED"
+        assert service.users == []
 
         reused = client.post(
             "/api/reviews/cards/81/rewrite-tasks",
@@ -603,22 +706,39 @@ def test_card_rewrite_task_runs_in_background_and_restores_comparison() -> None:
             json={"instruction": "改成列表", "mode": "SOURCE_FIRST"},
         )
         assert reused.json()["data"]["taskId"] == task["taskId"]
-        service.rewrite_release.set()
+        first_repository.succeed(
+            task["taskId"],
+            service.preview_card_rewrite(
+                81,
+                type("Payload", (), {"mode": "SOURCE_FIRST"})(),
+                "42",
+            ),
+        )
 
-        latest = None
-        for _ in range(100):
-            latest = client.get(
-                f"/api/reviews/cards/81/rewrite-tasks/{task['taskId']}",
-                headers=headers,
-            ).json()["data"]
-            if latest["status"] in {"SUCCEEDED", "FAILED"}:
-                break
-            time.sleep(0.01)
+        # 新实例只共享持久数据，不共享 API 进程对象，模拟服务重启。
+        restarted_repository = FakePersistentCardRewriteTaskRepository(tasks, invalidated)
+        app.dependency_overrides[get_card_rewrite_task_repository] = lambda: restarted_repository
+        latest = client.get(
+            f"/api/reviews/cards/81/rewrite-tasks/{task['taskId']}",
+            headers=headers,
+        ).json()["data"]
         assert latest["status"] == "SUCCEEDED"
         assert latest["result"]["proposed"]["answer"].startswith("-")
         assert latest["progress"]["stageCode"] == "rewrite.card.completed"
         reopened = client.get("/api/reviews/cards/81/rewrite-tasks/latest", headers=headers)
         assert reopened.json()["data"]["taskId"] == task["taskId"]
+        app.dependency_overrides[get_auth_service] = OtherUserAuthService
+        foreign_owner = client.get(
+            f"/api/reviews/cards/81/rewrite-tasks/{task['taskId']}",
+            headers=headers,
+        )
+        assert foreign_owner.json()["code"] == 0
+        app.dependency_overrides[get_auth_service] = StaticAuthService
+        mismatched = client.get(
+            f"/api/reviews/cards/82/rewrite-tasks/{task['taskId']}",
+            headers=headers,
+        )
+        assert mismatched.json()["code"] == 0
         applied = client.put(
             "/api/reviews/cards/81",
             headers=headers,
@@ -629,13 +749,7 @@ def test_card_rewrite_task_runs_in_background_and_restores_comparison() -> None:
             "/api/reviews/cards/81/rewrite-tasks/latest",
             headers=headers,
         ).json()["data"] is None
-        mismatched = client.get(
-            f"/api/reviews/cards/82/rewrite-tasks/{task['taskId']}",
-            headers=headers,
-        )
-        assert mismatched.json()["code"] == 0
     finally:
-        service.rewrite_release.set()
         app.dependency_overrides.clear()
 
 

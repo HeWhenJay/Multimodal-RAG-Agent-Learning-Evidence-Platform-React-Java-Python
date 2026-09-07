@@ -16,6 +16,13 @@ from fastapi import APIRouter, Depends, Query
 from app.core.current_user import CurrentUser
 from app.core.io_concurrency import configured_io_workers
 from app.core.result import BusinessError, Result
+from app.review.card_rewrite_tasks import (
+    CardRewriteTaskRecord,
+    CardRewriteTaskRepositoryProtocol,
+    PostgresCardRewriteTaskRepository,
+    initial_card_rewrite_progress,
+    progress_event,
+)
 from app.review.card_rewriter import infer_material_rewrite_card_count
 from app.review.generation_guard import ReviewGenerationGuard
 from app.review.service import ReviewService
@@ -156,6 +163,11 @@ def get_review_service() -> ReviewService:
     """提供默认复习服务，测试可替换为内存实现。"""
     # 复用同一 Redis 连接池和进程内锁，避免每个请求重复创建生成锁客户端。
     return ReviewService(generation_guard=_generation_guard)
+
+
+def get_card_rewrite_task_repository() -> CardRewriteTaskRepositoryProtocol:
+    """单卡改写任务必须使用 PostgreSQL，API 进程不持有权威状态。"""
+    return PostgresCardRewriteTaskRepository()
 
 
 @router.post("/sync", response_model=Result[ReviewSyncResult])
@@ -676,6 +688,17 @@ def review_card_library(
     return Result.success(execute("获取全量复习卡片库", lambda: service.list_card_library(str(current_user.id))))
 
 
+@router.get("/cards/pending-review", response_model=Result[list[ReviewCard]])
+def pending_review_cards(
+    current_user: CurrentUser,
+    service: ReviewService = Depends(get_review_service),
+) -> Result[list[ReviewCard]]:
+    """读取未通过自动门禁、等待用户逐张决定的完整候选。"""
+    return Result.success(
+        execute("获取待确认复习卡片", lambda: service.list_pending_review_cards(str(current_user.id)))
+    )
+
+
 @router.get("/cards/{card_id}", response_model=Result[ReviewCard])
 def reveal_review_card(
     card_id: int,
@@ -684,6 +707,18 @@ def reveal_review_card(
 ) -> Result[ReviewCard]:
     """用户主动查看答案时返回答案正文和原文 evidence。"""
     return Result.success(execute("查看复习卡片答案", lambda: service.get_card(card_id, str(current_user.id))))
+
+
+@router.post("/cards/{card_id}/keep", response_model=Result[ReviewCard])
+def keep_review_card(
+    card_id: int,
+    current_user: CurrentUser,
+    service: ReviewService = Depends(get_review_service),
+) -> Result[ReviewCard]:
+    """记录用户保留一张未通过自动门禁的候选卡片。"""
+    return Result.success(
+        execute("保留待确认复习卡片", lambda: service.accept_card_quality(card_id, str(current_user.id)))
+    )
 
 
 @router.post("/cards/{card_id}/rewrite-preview", response_model=Result[ReviewCardRewritePreview])
@@ -707,17 +742,24 @@ def start_review_card_rewrite_task(
     card_id: int,
     payload: ReviewCardRewriteRequest,
     current_user: CurrentUser,
-    service: ReviewService = Depends(get_review_service),
+    task_repository: CardRewriteTaskRepositoryProtocol = Depends(get_card_rewrite_task_repository),
 ) -> Result[ReviewCardRewriteTask]:
-    """创建单卡片后台改写任务，并立即返回任务状态。"""
+    """将单卡片改写写入耐久队列，并立即返回任务状态。"""
     user_id = str(current_user.id)
-    with _review_rewrite_jobs_lock:
-        existing = _find_active_review_rewrite_job(user_id, "CARD", card_id, payload)
-        if existing is not None:
-            return Result.success(_card_rewrite_task_response(existing))
-        job = _create_review_rewrite_job(user_id, "CARD", card_id, payload)
-    _review_rewrite_executor.submit(_run_review_rewrite_job, service, job)
-    return Result.success(_card_rewrite_task_response(job))
+    task = execute(
+        "创建单卡片后台改写任务",
+        lambda: task_repository.enqueue(
+            task_id=f"card-rewrite-{uuid4().hex[:12]}",
+            card_id=card_id,
+            user_id=user_id,
+            instruction=payload.instruction,
+            mode=payload.mode,
+            progress=initial_card_rewrite_progress(),
+        ),
+    )
+    if task is None:
+        raise BusinessError("复习卡片不存在")
+    return Result.success(_persisted_card_rewrite_task_response(task))
 
 
 @router.get(
@@ -727,13 +769,14 @@ def start_review_card_rewrite_task(
 def latest_review_card_rewrite_task(
     card_id: int,
     current_user: CurrentUser,
+    task_repository: CardRewriteTaskRepositoryProtocol = Depends(get_card_rewrite_task_repository),
 ) -> Result[ReviewCardRewriteTask | None]:
     """读取当前卡片最近一次后台改写任务，供重新打开弹窗恢复。"""
-    user_id = str(current_user.id)
-    with _review_rewrite_jobs_lock:
-        task_id = _latest_review_rewrite_jobs.get((user_id, "CARD", card_id))
-        job = _review_rewrite_jobs.get(task_id) if task_id else None
-        return Result.success(_card_rewrite_task_response(job) if job else None)
+    task = execute(
+        "读取最近单卡片改写任务",
+        lambda: task_repository.get_latest(card_id, str(current_user.id)),
+    )
+    return Result.success(_persisted_card_rewrite_task_response(task) if task else None)
 
 
 @router.get(
@@ -744,14 +787,16 @@ def get_review_card_rewrite_task(
     card_id: int,
     task_id: str,
     current_user: CurrentUser,
+    task_repository: CardRewriteTaskRepositoryProtocol = Depends(get_card_rewrite_task_repository),
 ) -> Result[ReviewCardRewriteTask]:
     """读取当前用户指定单卡片改写任务。"""
-    user_id = str(current_user.id)
-    with _review_rewrite_jobs_lock:
-        job = _review_rewrite_jobs.get(task_id)
-        if job is None or not _review_rewrite_job_matches(job, user_id, "CARD", card_id):
-            raise BusinessError("卡片改写任务不存在或已过期")
-        return Result.success(_card_rewrite_task_response(job))
+    task = execute(
+        "读取单卡片改写任务",
+        lambda: task_repository.get(task_id, card_id, str(current_user.id)),
+    )
+    if task is None:
+        raise BusinessError("卡片改写任务不存在或已过期")
+    return Result.success(_persisted_card_rewrite_task_response(task))
 
 
 @router.put("/cards/{card_id}", response_model=Result[ReviewCard])
@@ -760,11 +805,28 @@ def update_review_card(
     payload: ReviewCardUpdateRequest,
     current_user: CurrentUser,
     service: ReviewService = Depends(get_review_service),
+    task_repository: CardRewriteTaskRepositoryProtocol = Depends(get_card_rewrite_task_repository),
 ) -> Result[ReviewCard]:
     """应用用户确认后的卡片正文，同时保留原 FSRS 复习进度。"""
     user_id = str(current_user.id)
     updated = execute("更新复习卡片", lambda: service.update_card(card_id, payload, user_id))
-    _invalidate_review_rewrite_job(user_id, "CARD", card_id)
+    invalidation_message = "目标内容已更新，本次候选已失效，请重新生成"
+    invalidation_event = progress_event(
+        "rewrite.card.invalidated",
+        "候选已失效",
+        invalidation_message,
+        "FAILED",
+        100,
+    )
+    execute(
+        "失效单卡片改写任务",
+        lambda: task_repository.invalidate(
+            card_id,
+            user_id,
+            {**invalidation_event, "events": [invalidation_event]},
+            invalidation_message,
+        ),
+    )
     _invalidate_review_rewrite_job(user_id, "MATERIAL", updated.materialId)
     return Result.success(updated)
 
@@ -955,19 +1017,19 @@ def _set_review_rewrite_progress(
     job.updated_at = now
 
 
-def _card_rewrite_task_response(job: _ReviewRewriteJob) -> ReviewCardRewriteTask:
-    """把单卡片进程内任务转换为公开响应。"""
+def _persisted_card_rewrite_task_response(task: CardRewriteTaskRecord) -> ReviewCardRewriteTask:
+    """把 PostgreSQL 任务快照转换为公开响应。"""
     return ReviewCardRewriteTask(
-        taskId=job.task_id,
-        cardId=job.target_id,
-        instruction=job.payload.instruction,
-        mode=job.payload.mode,
-        status=job.status,  # type: ignore[arg-type]
-        progress=job.progress,
-        result=job.result if isinstance(job.result, ReviewCardRewritePreview) else None,
-        error=job.error,
-        createdAt=job.created_at,
-        updatedAt=job.updated_at,
+        taskId=task.task_id,
+        cardId=task.card_id,
+        instruction=task.instruction,
+        mode=task.mode,  # type: ignore[arg-type]
+        status=task.status,  # type: ignore[arg-type]
+        progress=task.progress,
+        result=ReviewCardRewritePreview.model_validate(task.result) if task.result else None,
+        error=task.error,
+        createdAt=task.created_at,
+        updatedAt=task.updated_at,
     )
 
 

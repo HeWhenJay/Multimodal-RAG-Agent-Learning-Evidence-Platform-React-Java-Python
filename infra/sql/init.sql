@@ -32,11 +32,13 @@ DROP TABLE IF EXISTS learning_evidence.log_event;
 DROP TABLE IF EXISTS learning_evidence.learning_review_card_exclusion;
 DROP TABLE IF EXISTS learning_evidence.learning_review_material_exclusion;
 DROP TABLE IF EXISTS learning_evidence.learning_review_log;
+DROP TABLE IF EXISTS learning_evidence.learning_review_card_rewrite_task;
 DROP TABLE IF EXISTS learning_evidence.learning_review_card;
 DROP TABLE IF EXISTS learning_evidence.learning_review_folder_material;
 DROP TABLE IF EXISTS learning_evidence.learning_review_folder;
 DROP TABLE IF EXISTS learning_evidence.learning_review_material;
 DROP TABLE IF EXISTS learning_evidence.learning_review_setting;
+DROP TABLE IF EXISTS learning_evidence.learning_knowledge_point;
 DROP TABLE IF EXISTS learning_evidence.learning_material;
 DROP TABLE IF EXISTS learning_evidence.auth_login_record;
 DROP TABLE IF EXISTS learning_evidence.auth_session;
@@ -167,11 +169,61 @@ CREATE INDEX idx_learning_material_user_status_updated_id
 CREATE INDEX idx_learning_material_active_index_job
     ON learning_evidence.learning_material(active_index_job_id);
 
+CREATE UNIQUE INDEX uq_learning_material_id_user
+    ON learning_evidence.learning_material(id, user_id);
+
 CREATE UNIQUE INDEX uq_learning_material_user_remote_url
     ON learning_evidence.learning_material(user_id, public_url)
     WHERE storage_type = 'remote'
       AND source IN ('bilibili', 'douyin')
       AND public_url IS NOT NULL;
+
+CREATE TABLE learning_evidence.learning_knowledge_point (
+    id BIGSERIAL PRIMARY KEY,
+    material_id BIGINT NOT NULL,
+    user_id VARCHAR(120) NOT NULL,
+    index_request_version INTEGER NOT NULL,
+    source_key VARCHAR(100) NOT NULL,
+    title VARCHAR(240) NOT NULL,
+    summary_text TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    corrected_text TEXT,
+    start_time VARCHAR(30),
+    end_time VARCHAR(30),
+    evidence_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_channel VARCHAR(30) NOT NULL,
+    importance VARCHAR(20) NOT NULL DEFAULT 'NORMAL',
+    organization_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    review_status VARCHAR(20) NOT NULL DEFAULT 'NOT_SELECTED',
+    user_note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_learning_point_material_user
+        FOREIGN KEY (material_id, user_id)
+        REFERENCES learning_evidence.learning_material(id, user_id)
+        ON DELETE CASCADE,
+    CONSTRAINT uk_learning_point_version_source UNIQUE (material_id, index_request_version, source_key),
+    CONSTRAINT ck_learning_point_version CHECK (index_request_version >= 0),
+    CONSTRAINT ck_learning_point_content CHECK (
+        LENGTH(BTRIM(title)) > 0 AND LENGTH(BTRIM(summary_text)) > 0 AND LENGTH(BTRIM(raw_text)) > 0
+    ),
+    CONSTRAINT ck_learning_point_evidence_arrays CHECK (
+        jsonb_typeof(evidence_ids) = 'array' AND jsonb_typeof(evidence_refs) = 'array'
+    ),
+    CONSTRAINT ck_learning_point_source_channel CHECK (
+        source_channel IN ('SUBTITLE', 'OCR', 'SEGMENT_SUMMARY', 'MIXED', 'TEXT')
+    ),
+    CONSTRAINT ck_learning_point_importance CHECK (importance IN ('NORMAL', 'IMPORTANT')),
+    CONSTRAINT ck_learning_point_organization CHECK (organization_status IN ('ACTIVE', 'IGNORED')),
+    CONSTRAINT ck_learning_point_review CHECK (review_status IN ('NOT_SELECTED', 'ADDED'))
+);
+
+CREATE INDEX idx_learning_point_user_material_version
+    ON learning_evidence.learning_knowledge_point(user_id, material_id, index_request_version, id);
+
+CREATE INDEX idx_learning_point_user_filters
+    ON learning_evidence.learning_knowledge_point(user_id, importance, organization_status, review_status, updated_at DESC);
 
 CREATE TABLE learning_evidence.learning_review_setting (
     user_id VARCHAR(120) PRIMARY KEY,
@@ -303,11 +355,15 @@ CREATE TABLE learning_evidence.learning_review_card (
     lapse_count INTEGER NOT NULL DEFAULT 0,
     last_reviewed_at TIMESTAMPTZ,
     active BOOLEAN NOT NULL DEFAULT TRUE,
+    quality_status VARCHAR(24) NOT NULL DEFAULT 'PASSED',
+    quality_feedback JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_learning_review_card_source UNIQUE (material_id, source_key),
     CONSTRAINT ck_learning_review_retrievability CHECK (retrievability BETWEEN 0 AND 1),
-    CONSTRAINT ck_learning_review_counts CHECK (review_count >= 0 AND lapse_count >= 0)
+    CONSTRAINT ck_learning_review_counts CHECK (review_count >= 0 AND lapse_count >= 0),
+    CONSTRAINT ck_learning_review_card_quality_status
+        CHECK (quality_status IN ('PASSED', 'NEEDS_REVIEW', 'ACCEPTED'))
 );
 
 CREATE INDEX idx_learning_review_card_due
@@ -321,6 +377,42 @@ CREATE INDEX idx_learning_review_card_user_active_due_material_id
 
 CREATE INDEX idx_learning_review_card_material_user_active_id
     ON learning_evidence.learning_review_card(material_id, user_id, active, id);
+
+CREATE TABLE learning_evidence.learning_review_card_rewrite_task (
+    id VARCHAR(80) PRIMARY KEY,
+    card_id BIGINT NOT NULL REFERENCES learning_evidence.learning_review_card(id) ON DELETE CASCADE,
+    user_id VARCHAR(120) NOT NULL,
+    instruction TEXT NOT NULL,
+    mode VARCHAR(32) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'QUEUED',
+    progress JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result JSONB,
+    error VARCHAR(1000),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    locked_by VARCHAR(120),
+    lease_until TIMESTAMPTZ,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    invalidated_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_review_card_rewrite_task_mode
+        CHECK (mode IN ('STRICT_SOURCE', 'SOURCE_FIRST', 'SOURCE_REFERENCE')),
+    CONSTRAINT ck_review_card_rewrite_task_status
+        CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')),
+    CONSTRAINT ck_review_card_rewrite_task_attempt_count CHECK (attempt_count >= 0)
+);
+
+CREATE UNIQUE INDEX uq_review_card_rewrite_task_active
+    ON learning_evidence.learning_review_card_rewrite_task(user_id, card_id)
+    WHERE status IN ('QUEUED', 'RUNNING');
+
+CREATE INDEX idx_review_card_rewrite_task_claim
+    ON learning_evidence.learning_review_card_rewrite_task(status, lease_until, created_at)
+    WHERE invalidated_at IS NULL;
+
+CREATE INDEX idx_review_card_rewrite_task_user_card_latest
+    ON learning_evidence.learning_review_card_rewrite_task(user_id, card_id, created_at DESC);
 
 CREATE TABLE learning_evidence.learning_review_card_exclusion (
     id BIGSERIAL PRIMARY KEY,

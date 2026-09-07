@@ -90,6 +90,31 @@ def test_pgvector_index_blocks_rejects_empty_chunks(monkeypatch):
     assert cleaned == ["doc-empty"]
 
 
+def test_pgvector_list_evidences_full_text_returns_complete_chunk(monkeypatch):
+    """学习知识点原文读取不能沿用回答 evidence 的 220 字符摘要。"""
+    content = ("完整转写  保留间距\n" * 120).strip()
+    cursor = FakeCursor(rows=[{
+        "chunk_id": "material-12-chunk-1",
+        "document_id": "material-12",
+        "chunk_position": 0,
+        "section_name": "监督学习",
+        "text": content,
+        "metadata": {"startTime": "00:08:24", "endTime": "00:10:16", "evidenceChannel": "subtitle"},
+        "term_counts": {},
+        "token_count": 360,
+        "title": "机器学习概述",
+        "source": "bilibili",
+        "document_type": "mp4",
+    }])
+    store = PgVectorRagStore("postgresql://unused", ensure_schema=False)
+    monkeypatch.setattr(store, "_connect", lambda: FakeConnection(cursor))
+
+    result = store.list_evidences("material-12", 1, full_text=True)
+
+    assert result[0].snippet == content
+    assert len(result[0].snippet) > 220
+
+
 def test_pgvector_index_blocks_writes_document_and_chunks_in_transaction(monkeypatch):
     store = PgVectorRagStore("postgresql://unused", ensure_schema=False)
     chunk = Chunk(

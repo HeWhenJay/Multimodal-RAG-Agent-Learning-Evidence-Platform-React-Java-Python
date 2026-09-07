@@ -129,6 +129,36 @@ def test_review_graph_reports_real_nodes_attempts_and_terminal_progress() -> Non
     assert events[-1]["percent"] == 94
 
 
+def test_review_graph_runs_translation_before_card_generation() -> None:
+    """外语翻译上下文必须在 actor 前生成，并作为独立节点公开进度。"""
+    events: list[dict] = []
+    actor_contexts: list[dict] = []
+
+    def actor(_attempt: int, _feedback: list[str], _previous: dict, context: dict) -> dict:
+        actor_contexts.append(context)
+        return {"cards": [{"question": "Kafka 副本机制是什么？"}]}
+
+    outcome = run_review_generation_graph(
+        translator=lambda: {
+            "status": "COMPLETED",
+            "translatedEvidenceCount": 2,
+            "translatedSnippets": {"e-1": "中文翻译"},
+        },
+        actor=actor,
+        observer=lambda _candidate, _context: {"ok": True},
+        plan={},
+        on_progress=events.append,
+    )
+
+    assert outcome.attempts == 1
+    assert actor_contexts[0]["translation"]["translatedSnippets"] == {"e-1": "中文翻译"}
+    assert [event["stageCode"] for event in events[:3]] == [
+        "review.planner",
+        "review.translation.detect",
+        "review.translation",
+    ]
+
+
 def card(
     index: int,
     *,

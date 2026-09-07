@@ -4,6 +4,7 @@ import { Navigate, RouterProvider, createBrowserRouter } from 'react-router-dom'
 import { AgentWorkspace } from './pages/agent/AgentWorkspace';
 import { Dashboard } from './pages/Dashboard';
 import { LearningMaterials } from './pages/materials/LearningMaterials';
+import { LearningWorkspace } from './pages/materials/LearningWorkspace';
 import { MaterialPreview } from './pages/material-preview/MaterialPreview';
 import { Settings } from './pages/Settings';
 import { VideoReview } from './pages/video-review/VideoReview';
@@ -41,6 +42,7 @@ const router = createBrowserRouter([
     children: [
       { index: true, element: <Dashboard /> },
       { path: 'materials', element: <LearningMaterials /> },
+      { path: 'materials/:id/learn', element: <LearningWorkspace /> },
       { path: 'preview/material/:id', element: <MaterialPreview /> },
       { path: 'videos', element: <VideoReview /> },
       { path: 'reviews', element: <ReviewCenter /> },

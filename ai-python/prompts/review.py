@@ -10,6 +10,30 @@ REVIEW_CARD_PROMPT_VERSION = "review-card-v15"
 REVIEW_MISSING_KNOWLEDGE_PROMPT_VERSION = "review-missing-knowledge-v2"
 REVIEW_CARD_REWRITE_PROMPT_VERSION = "review-card-rewrite-v2"
 REVIEW_MATERIAL_REWRITE_PROMPT_VERSION = "review-material-rewrite-v3"
+REVIEW_VIDEO_TRANSLATION_PROMPT_VERSION = "review-video-translation-v1"
+
+
+def review_video_translation_system_prompt() -> str:
+    """返回外语学习视频证据的中文翻译约束。"""
+    return (
+        "你是学习视频字幕翻译器。把输入的非中文授课内容准确翻译为简体中文，保留技术术语、代码、数字、因果、否定和问题语气。"
+        "不得补充原文没有的知识，不得总结、删减或回答问题。每条输出必须沿用输入 evidenceId，且只输出唯一 JSON 对象。"
+    )
+
+
+def review_video_translation_user_prompt(evidences: list[dict[str, str]]) -> str:
+    """构造一批保留 evidenceId 的视频字幕翻译输入。"""
+    payload = {
+        "任务": "逐条翻译为简体中文",
+        "Prompt版本": REVIEW_VIDEO_TRANSLATION_PROMPT_VERSION,
+        "输出结构": {"translations": [{"evidenceId": "输入中的原 ID", "text": "完整中文翻译"}]},
+        "evidence": evidences,
+    }
+    return "严格逐条翻译以下 JSON，不得合并、遗漏或新增 evidenceId：\n" + json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def review_card_system_prompt() -> str:

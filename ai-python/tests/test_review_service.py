@@ -9,7 +9,7 @@ import pytest
 
 from app.core.result import BusinessError
 from app.review.fsrs_scheduler import FsrsReviewScheduler
-from app.review.knowledge_extractor import ReviewExtractionError
+from app.review.knowledge_extractor import ExtractionResult, KnowledgePoint, ReviewExtractionError
 from app.review.generation_graph import ReviewManualReviewRequired
 from app.review.repository import (
     CURRENT_REVIEW_EXTRACTORS,
@@ -191,6 +191,18 @@ def test_grade_allows_remaining_cards_from_a_document_already_started_today() ->
     assert transaction.saved is True
 
 
+def test_grade_rejects_card_waiting_for_user_quality_decision() -> None:
+    """待确认候选不能绕过保留或重新生成动作直接进入 FSRS 评分。"""
+    transaction = GradeTransaction(NOW)
+    transaction.card = replace(transaction.card, quality_status="NEEDS_REVIEW")
+    service = ReviewService(repository=GradeRepository(transaction), now_provider=lambda: NOW)
+
+    with pytest.raises(BusinessError, match="请先保留或重新生成"):
+        service.grade(41, ReviewGradeRequest(rating=3), "7")
+
+    assert transaction.saved is False
+
+
 def test_grade_rejects_a_new_document_after_daily_document_limit() -> None:
     """当天文档额度已满时，新文档卡片不能绕过服务端限制。"""
     transaction = GradeTransaction(NOW)
@@ -260,8 +272,8 @@ def test_current_generation_requires_a_stable_terminal_status() -> None:
     assert material_generation_is_current(replace(base, synced_index_request_version=0), 1) is False
 
 
-def test_material_queries_only_expose_generated_review_summary() -> None:
-    """复习资料列表先读取资料，再按 ID 读取复习摘要且不使用联表。"""
+def test_material_queries_only_expose_confirmed_review_materials_and_generated_summary() -> None:
+    """复习资料列表只读取已进入复习域的资料，再按 ID 读取复习摘要且不使用联表。"""
     class RecordingCursor:
         """记录两阶段资料列表查询并返回一条可合并记录。"""
 
@@ -310,10 +322,57 @@ def test_material_queries_only_expose_generated_review_summary() -> None:
     assert materials[0].summary == "复习模型总结"
     assert materials[0].card_count == 3
     assert all(" JOIN " not in " ".join(statement.split()).upper() for statement in cursor.statements)
+    assert "EXISTS" in cursor.statements[0]
+    assert "learning_review_material review_material" in cursor.statements[0]
     assert "NOT EXISTS" in cursor.statements[0]
     assert "ANY(%s::BIGINT[])" in cursor.statements[1]
     assert "lm.document_summary" not in " ".join(cursor.statements)
     assert "generation_progress" in cursor.statements[1]
+
+
+def test_material_row_merge_keeps_manual_review_count_and_excludes_failed_index_from_queue() -> None:
+    """批量合并不能把待确认卡片归零，也不能把索引失败资料伪装成待生成。"""
+    transaction = DatabaseReviewTransaction(None, "learning_evidence")
+    base_rows = [
+        {
+            "material_id": 12,
+            "title": "Kafka 高可用",
+            "document_type": "markdown",
+            "material_status": "READY",
+            "index_request_version": 2,
+            "material_updated_at": NOW,
+        },
+        {
+            "material_id": 13,
+            "title": "失效视频",
+            "document_type": "mp4",
+            "material_status": "FAILED",
+            "index_request_version": 1,
+            "material_updated_at": NOW,
+        },
+    ]
+    review_rows = [{
+        "material_id": 12,
+        "synced_index_request_version": 2,
+        "is_learning_content": True,
+        "category": "技术原理",
+        "review_status": "NEEDS_REVIEW",
+        "reason": "有 2 张卡片等待确认",
+        "card_count": 14,
+        "extractor": "review-card-v12",
+        "material_summary": "摘要",
+        "generation_attempts": 1,
+        "quality_feedback": ["待确认"],
+        "generation_progress": {},
+        "review_updated_at": NOW,
+    }]
+
+    merged = transaction._merge_review_material_rows(base_rows, review_rows)
+
+    assert merged[0].status == "NEEDS_REVIEW"
+    assert merged[0].card_count == 14
+    assert merged[1].status == "FAILED"
+    assert merged[1].reason == "学习资料索引失败，请先修复或重建索引"
 
 
 class SummaryGenerationTransaction:
@@ -430,6 +489,49 @@ def test_review_model_failure_is_persisted_and_deactivates_old_cards() -> None:
     assert transaction.saved["extractor"] == "failed:review-card-v15"
     assert transaction.saved["cards"] == []
     assert transaction.saved["generation_progress_event"]["stageCode"] == "review.failed"
+
+
+def test_generation_persists_failed_candidates_for_individual_user_decisions() -> None:
+    """同批合格和失败候选都写入，资料停在 NEEDS_REVIEW 等待逐卡处理。"""
+    class PartialExtractor:
+        def extract(self, _material, evidences):
+            reference = evidences[0]
+            return ExtractionResult(
+                is_learning_content=True,
+                category="技术原理",
+                reason="部分卡片等待确认",
+                knowledge_points=(
+                    KnowledgePoint("knowledge-ok", "ISR 是什么？", "ISR 是同步副本集合。", "回忆副本范围", (reference,)),
+                    KnowledgePoint(
+                        "candidate-pending",
+                        "这个机制还有什么作用？",
+                        "模型候选答案",
+                        None,
+                        (),
+                        quality_status="NEEDS_REVIEW",
+                        quality_feedback=("缺少 evidence 引用",),
+                    ),
+                ),
+                extractor=CURRENT_REVIEW_EXTRACTORS[0],
+                summary="资料介绍 Kafka ISR。",
+                needs_manual_review=True,
+            )
+
+    transaction = SummaryGenerationTransaction()
+    service = ReviewService(
+        repository=FakeReviewRepository(transaction),
+        extractor=PartialExtractor(),  # type: ignore[arg-type]
+        now_provider=lambda: NOW,
+    )
+    material = MaterialSourceRecord(12, "Kafka 高可用", "7", "pdf", "READY", None, 1, NOW)
+
+    result = service._generate(material, "7", force=True)
+
+    assert result is not None
+    assert result.status == "NEEDS_REVIEW"
+    assert transaction.saved is not None
+    assert [card.quality_status for card in transaction.saved["cards"]] == ["PASSED", "NEEDS_REVIEW"]
+    assert transaction.saved["cards"][1].evidence_refs_json == "[]"
 
 
 def test_unexpected_extractor_failure_is_persisted_instead_of_remaining_pending() -> None:

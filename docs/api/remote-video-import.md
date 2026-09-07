@@ -100,10 +100,11 @@ Content-Type: application/json
 
 服务端从分享文案中提取 HTTP(S) URL，再逐条执行平台白名单和规范化：
 
-- Bilibili 删除追踪参数，只保留合法 `p` 分 P。
+- Bilibili 删除追踪参数，只保留合法 `p` 分 P；浏览器“复制指向突出显示内容的链接”携带 `#:~:text=` 时，先用文字锚点唯一匹配公开分集标题，再校正复制时遗留的当前播放页。
 - 抖音完整作品页统一为 `https://www.douyin.com/video/{aweme_id}`。
 - 抖音短链删除 query/fragment，但 API 进程不跟随重定向；固定 MCP 服务负责解析。
 - 批次内相同规范化 URL 只入队一次。
+- 每批最多识别 200 个候选链接；需要远端分集清单的文字锚点最多覆盖 8 个不同 BV，避免同步请求无界增长。
 - 单条失败不阻断其他链接。
 
 逐条 `status` 为 `QUEUED`、`REUSED`、`DUPLICATE` 或 `REJECTED`。批量接口没有“每次最多 2 条”的业务限制，超出 worker 槽位的任务保留在耐久队列中。

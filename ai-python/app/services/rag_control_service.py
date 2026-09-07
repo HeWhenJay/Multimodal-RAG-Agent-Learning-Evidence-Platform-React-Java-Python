@@ -46,7 +46,15 @@ from app.storage.object_storage import (
     build_rag_object_storage,
 )
 from app.services.video_parallel_indexing import parse_video_source_with_worker_pool
-from app.services.remote_video_import import RemoteVideoUrl, extract_remote_video_urls, validate_remote_video_url
+from app.services.remote_video_import import (
+    BilibiliTextFragmentPageResolver,
+    REMOTE_VIDEO_BATCH_MAX_CANDIDATES,
+    REMOTE_VIDEO_BATCH_MAX_FRAGMENT_VIDEOS,
+    RemoteVideoUrl,
+    extract_bilibili_text_fragment_tokens,
+    extract_remote_video_urls,
+    validate_remote_video_url,
+)
 from app.services.material_processing_progress import build_material_processing_progress, public_progress_text
 from rag.loaders.document_parsers import DocumentParserRouter
 from rag.loaders.mineru_loader import MineruDocumentLoader
@@ -112,12 +120,14 @@ class RagControlService:
         object_storage: RagObjectStorage | None = None,
         task_repository: RagQueryTaskRepositoryProtocol | None = None,
         executor: object | None = None,
+        bilibili_page_resolver: BilibiliTextFragmentPageResolver | None = None,
     ) -> None:
         self.repository = repository or RagControlRepository()
         self.store = store or create_rag_store()
         self.parser_router = parser_router or DocumentParserRouter(MineruDocumentLoader())
         self.object_storage = object_storage or build_rag_object_storage()
         self.task_repository = task_repository or build_query_task_repository()
+        self.bilibili_page_resolver = bilibili_page_resolver or BilibiliTextFragmentPageResolver()
         # 兼容已有测试或外部构造参数；耐久任务不再提交进程内 executor。
         self._legacy_executor = executor
 
@@ -226,7 +236,7 @@ class RagControlService:
         """创建 Bilibili 多模态或抖音语音转写耐久索引任务。"""
         if not request.confirmedAuthorized:
             raise BusinessError("请先确认你有权处理该视频内容")
-        remote = validate_remote_video_url(request.url)
+        remote = self._resolved_remote_video_url(request.url)
         material, _queued = self._enqueue_remote_video(remote, request.highPrecision, user_id)
         return material
 
@@ -241,12 +251,25 @@ class RagControlService:
         candidates = extract_remote_video_urls(request.text)
         if not candidates:
             raise BusinessError("未识别到 HTTP(S) 视频链接")
+        if len(candidates) > REMOTE_VIDEO_BATCH_MAX_CANDIDATES:
+            raise BusinessError(f"每批最多接入 {REMOTE_VIDEO_BATCH_MAX_CANDIDATES} 个视频链接")
 
         items: list[RagRemoteVideoBatchItemResponse] = []
         seen_urls: set[str] = set()
+        fragment_video_ids: set[str] = set()
         for candidate in candidates:
             try:
                 remote = validate_remote_video_url(candidate.value)
+                if remote.platform == "bilibili" and extract_bilibili_text_fragment_tokens(candidate.value):
+                    if (
+                        remote.video_id not in fragment_video_ids
+                        and len(fragment_video_ids) >= REMOTE_VIDEO_BATCH_MAX_FRAGMENT_VIDEOS
+                    ):
+                        raise BusinessError(
+                            f"每批最多解析 {REMOTE_VIDEO_BATCH_MAX_FRAGMENT_VIDEOS} 个不同的 Bilibili 文字锚点视频"
+                        )
+                    fragment_video_ids.add(remote.video_id)
+                remote = self.bilibili_page_resolver.resolve(candidate.value, remote)
             except BusinessError as exc:
                 items.append(
                     RagRemoteVideoBatchItemResponse(
@@ -301,6 +324,11 @@ class RagControlService:
             rejectedCount=sum(item.status == "REJECTED" for item in items),
             items=items,
         )
+
+    def _resolved_remote_video_url(self, value: str) -> RemoteVideoUrl:
+        """先做平台白名单校验，再按 Bilibili 文字锚点校正可能失真的分 P。"""
+        remote = validate_remote_video_url(value)
+        return self.bilibili_page_resolver.resolve(value, remote)
 
     def _enqueue_remote_video(
         self,

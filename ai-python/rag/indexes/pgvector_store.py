@@ -774,7 +774,7 @@ class PgVectorRagStore:
         )
 
     @logged_rag_method("evidence.list", "pgvector_list_evidences", "读取 pgvector 文档 evidence")
-    def list_evidences(self, document_id: str, limit: int = 20) -> list[Evidence]:
+    def list_evidences(self, document_id: str, limit: int = 20, *, full_text: bool = False) -> list[Evidence]:
         with self._connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -800,7 +800,13 @@ class PgVectorRagStore:
                     (document_id, limit),
                 )
                 rows = cursor.fetchall()
-        return [self._to_evidence(normalize_row(row), 1.0, retrieval_source="summary") for row in rows]
+        evidences = [self._to_evidence(normalize_row(row), 1.0, retrieval_source="summary") for row in rows]
+        if not full_text:
+            return evidences
+        return [
+            evidence.model_copy(update={"snippet": str(normalize_row(row).get("text") or "").strip()})
+            for evidence, row in zip(evidences, rows, strict=True)
+        ]
 
     @logged_rag_method("index.promote", "pgvector_promote_staged_index", "将 staging 索引提升为 canonical")
     def promote_staged_index(

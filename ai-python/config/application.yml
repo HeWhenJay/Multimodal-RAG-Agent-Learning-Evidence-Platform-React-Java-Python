@@ -6,6 +6,11 @@ server:
   port: ${AI_SERVICE_PORT:8090}
   reload: ${AI_SERVICE_RELOAD:true}
 
+health:
+  readiness:
+    # 远程中间件首次连接可能包含隧道唤醒，探针需覆盖一次完整握手。
+    timeout-seconds: ${HEALTH_READINESS_TIMEOUT_SECONDS:5}
+
 llm:
   # 所有在线模型 HTTP 请求共用专用 I/O 线程池，避免阻塞 API、Worker 或 Agent 编排线程。
   io-max-workers: ${LLM_IO_MAX_WORKERS:16}
@@ -115,31 +120,6 @@ rag:
   staging-failed-retention-hours: ${RAG_STAGING_FAILED_RETENTION_HOURS:168}
 
 review:
-  llm:
-    # 复习请求统一走本机 OpenAI-compatible 中转；密钥只从环境变量或本地未提交配置读取。
-    model: ${REVIEW_LLM_MODEL:gpt-5.6-terra}
-    reasoning-effort: ${REVIEW_LLM_REASONING_EFFORT:max}
-    thinking-enabled: ${REVIEW_LLM_THINKING_ENABLED:true}
-    base-url: ${REVIEW_LLM_BASE_URL:http://localhost:58966/v1}
-    api-key: ${REVIEW_LLM_API_KEY:}
-    fallback:
-      # 本机中转不可用时才直连 DeepSeek；密钥优先读 REVIEW_LLM_FALLBACK_API_KEY，兼容 DEEPSEEK_API_KEY。
-      enabled: ${REVIEW_LLM_FALLBACK_ENABLED:true}
-      model: ${REVIEW_LLM_FALLBACK_MODEL:deepseek-v4-flash}
-      base-url: ${REVIEW_LLM_FALLBACK_BASE_URL:https://api.deepseek.com}
-      api-key: ${REVIEW_LLM_FALLBACK_API_KEY:}
-    # 615 秒覆盖 Cockpit 两次 180 秒流打开、240 秒流空闲和 15 秒余量。
-    timeout-seconds: ${REVIEW_EXTRACTION_TIMEOUT_SECONDS:615}
-    max-in-flight: ${REVIEW_DEEPSEEK_MAX_IN_FLIGHT:16}
-    cockpit:
-      retry-enabled: ${REVIEW_COCKPIT_RETRY_ENABLED:true}
-      stream-open-timeout-seconds: ${REVIEW_COCKPIT_STREAM_OPEN_TIMEOUT_SECONDS:180}
-      stream-idle-timeout-seconds: ${REVIEW_COCKPIT_STREAM_IDLE_TIMEOUT_SECONDS:240}
-      bootstrap-retries: ${REVIEW_COCKPIT_BOOTSTRAP_RETRIES:1}
-      request-retries: ${REVIEW_COCKPIT_REQUEST_RETRIES:1}
-      retry-base-delay-ms: ${REVIEW_COCKPIT_RETRY_BASE_DELAY_MS:300}
-      retry-max-delay-ms: ${REVIEW_COCKPIT_RETRY_MAX_DELAY_MS:1500}
-      keepalive-seconds: ${REVIEW_COCKPIT_KEEPALIVE_SECONDS:15}
   langextract:
     enabled: ${REVIEW_LANGEXTRACT_ENABLED:true}
     extraction-passes: ${REVIEW_LANGEXTRACT_EXTRACTION_PASSES:2}
@@ -183,7 +163,7 @@ workers:
     query-task-ttl-seconds: ${RAG_QUERY_TASK_TTL_SECONDS:1800}
     local-index-enabled: ${RAG_LOCAL_INDEX_WORKER_ENABLED:true}
   review-sync:
-    # RAG 终态回写后异步生成复习卡片；模型等待属于 I/O，默认使用 2n=16。
+    # 旧部署兼容项；RAG 终态不再自动生成复习卡片。
     max-workers: ${RAG_REVIEW_SYNC_WORKERS:16}
   review-task:
     # 领取服务重启后遗留的 GENERATING/queued 复习任务，模型等待属于 I/O。
@@ -195,6 +175,10 @@ workers:
 
 auth:
   database-url: ${AUTH_DATABASE_URL:}
+
+learning:
+  # 多实例部署必须设置为同一高熵密钥；本地单进程留空时使用进程级随机密钥。
+  media-signing-secret: ${LEARNING_MEDIA_SIGNING_SECRET:}
 
 logs:
   enabled: ${EVIDENCE_LOGS_ENABLED:true}

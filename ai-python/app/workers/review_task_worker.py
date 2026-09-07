@@ -12,15 +12,25 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.io_concurrency import configured_io_workers
+from app.core.result import BusinessError
 from app.core.runtime_config import load_runtime_config, parse_args
+from app.review.card_rewrite_tasks import (
+    CardRewriteTaskRecord,
+    CardRewriteTaskRepositoryProtocol,
+    PostgresCardRewriteTaskRepository,
+    append_progress,
+    progress_event,
+)
 from app.review.repository import MaterialSourceRecord, ReviewRepository
 from app.review.service import ReviewService
+from app.schemas.review import ReviewCardRewriteRequest
 
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_REVIEW_TASK_BATCH_SIZE = 16
 DEFAULT_REVIEW_TASK_STALE_SECONDS = 1200
 DEFAULT_REVIEW_TASK_POLL_SECONDS = 2.0
+_DEFAULT_CARD_TASK_REPOSITORY = object()
 
 
 class ReviewGenerationTaskWorker:
@@ -33,16 +43,22 @@ class ReviewGenerationTaskWorker:
         service: ReviewService | None = None,
         worker_id: str | None = None,
         max_workers: int | None = None,
+        card_task_repository: CardRewriteTaskRepositoryProtocol | None | object = _DEFAULT_CARD_TASK_REPOSITORY,
     ) -> None:
         self.repository = repository or ReviewRepository()
         self.service = service or ReviewService(repository=self.repository)
         self.worker_id = worker_id or build_worker_id()
+        self.card_task_repository = (
+            PostgresCardRewriteTaskRepository()
+            if card_task_repository is _DEFAULT_CARD_TASK_REPOSITORY
+            else card_task_repository
+        )
         self.max_workers = resolve_review_task_workers(max_workers)
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="review-durable-worker",
         )
-        self._active: dict[int, Future[Any]] = {}
+        self._active: dict[tuple[str, object], Future[Any]] = {}
         self._lock = threading.Lock()
 
     def run_once(self) -> dict[str, int]:
@@ -61,21 +77,46 @@ class ReviewGenerationTaskWorker:
             "REVIEW_TASK_WORKER_STALE_SECONDS",
             DEFAULT_REVIEW_TASK_STALE_SECONDS,
         )
-        with self.repository.transaction() as transaction:
-            candidates = transaction.claim_review_generation_candidates(
-                batch_size=batch_size,
-                stale_seconds=stale_seconds,
-            )
-
+        card_tasks: list[CardRewriteTaskRecord] = []
         submitted = 0
+        if self.card_task_repository is not None:
+            card_tasks = self.card_task_repository.claim(
+                worker_id=self.worker_id,
+                batch_size=batch_size,
+                lease_seconds=stale_seconds,
+            )
+            for task in card_tasks:
+                key = ("CARD_REWRITE", task.task_id)
+                with self._lock:
+                    if key in self._active:
+                        continue
+                    future = self._executor.submit(self._run_card_rewrite, task)
+                    self._active[key] = future
+                    submitted += 1
+
+        remaining = max(0, available - submitted)
+        candidates: list[MaterialSourceRecord] = []
+        if remaining > 0:
+            with self.repository.transaction() as transaction:
+                candidates = transaction.claim_review_generation_candidates(
+                    batch_size=min(remaining, batch_size),
+                    stale_seconds=stale_seconds,
+                )
         for material in candidates:
+            key = ("MATERIAL", material.id)
             with self._lock:
-                if material.id in self._active:
+                if key in self._active:
                     continue
                 future = self._executor.submit(self._run_material, material)
-                self._active[material.id] = future
+                self._active[key] = future
                 submitted += 1
-        return {"claimed": len(candidates), "submitted": submitted, "active": len(self._active)}
+        return {
+            "claimed": len(card_tasks) + len(candidates),
+            "submitted": submitted,
+            "active": len(self._active),
+            "card_rewrite_claimed": len(card_tasks),
+            "material_claimed": len(candidates),
+        }
 
     def close(self, *, wait: bool = False) -> None:
         """关闭恢复线程池；服务停止时不等待模型请求自然结束。"""
@@ -93,12 +134,75 @@ class ReviewGenerationTaskWorker:
                 exc.__class__.__name__,
             )
 
+    def _run_card_rewrite(self, task: CardRewriteTaskRecord) -> None:
+        """生成单卡片候选，并用 worker owner 围栏只发布一次。"""
+        if self.card_task_repository is None:
+            return
+        try:
+            result = self.service.preview_card_rewrite(
+                task.card_id,
+                ReviewCardRewriteRequest(instruction=task.instruction, mode=task.mode),  # type: ignore[arg-type]
+                task.user_id,
+            )
+            progress = append_progress(
+                task.progress,
+                progress_event(
+                    "rewrite.card.validate",
+                    "校验证据与候选",
+                    "候选已生成，正在整理修改前后对比",
+                    "RUNNING",
+                    85,
+                ),
+            )
+            progress = append_progress(
+                progress,
+                progress_event(
+                    "rewrite.card.completed",
+                    "对比生成完成",
+                    "修改前后对比已生成，请确认后再应用",
+                    "SUCCEEDED",
+                    100,
+                ),
+            )
+            published = self.card_task_repository.complete(
+                task.task_id,
+                self.worker_id,
+                result.model_dump(mode="json"),
+                progress,
+            )
+            if not published:
+                LOGGER.info("单卡改写结果已失效或由其他 worker 发布: taskId=%s", task.task_id)
+        except BusinessError as exc:
+            self._fail_card_rewrite(task, exc.message)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不能停止耐久 worker。
+            LOGGER.warning(
+                "单卡改写任务失败: taskId=%s, errorType=%s",
+                task.task_id,
+                exc.__class__.__name__,
+            )
+            self._fail_card_rewrite(task, "生成卡片改写对比失败")
+
+    def _fail_card_rewrite(self, task: CardRewriteTaskRecord, message: str) -> None:
+        if self.card_task_repository is None:
+            return
+        progress = append_progress(
+            task.progress,
+            progress_event(
+                "rewrite.card.failed",
+                "改写失败",
+                message,
+                "FAILED",
+                100,
+            ),
+        )
+        self.card_task_repository.fail(task.task_id, self.worker_id, message, progress)
+
     def _remove_finished(self) -> None:
         """清理已完成 Future，释放下一轮领取槽位。"""
         with self._lock:
-            finished = [material_id for material_id, future in self._active.items() if future.done()]
-            for material_id in finished:
-                self._active.pop(material_id, None)
+            finished = [key for key, future in self._active.items() if future.done()]
+            for key in finished:
+                self._active.pop(key, None)
 
     def run_forever(self, stop_event: threading.Event) -> None:
         """持续恢复数据库中的复习生成任务，直到收到停止信号。"""

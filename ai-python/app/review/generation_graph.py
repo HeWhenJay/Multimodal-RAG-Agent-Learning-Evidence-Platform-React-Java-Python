@@ -9,6 +9,7 @@ import os
 import re
 from typing import Any, Callable, TypedDict
 
+from app.core.gpt_deepseek_config import DEFAULT_MODEL as DEFAULT_GPT_DEEPSEEK_MODEL
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 
@@ -33,6 +34,7 @@ class ReviewGenerationState(TypedDict, total=False):
     repair_feedback: list[str]
     feedback_history: list[str]
     curator_context: dict[str, Any]
+    translation_context: dict[str, Any]
     merge_plan: dict[str, Any]
     merge_round: int
     max_merge_rounds: int
@@ -69,7 +71,8 @@ class ReviewManualReviewRequired(RuntimeError):
         self.last_valid_result = last_valid_result
 
 
-Curator = Callable[[], dict[str, Any]]
+Curator = Callable[..., dict[str, Any]]
+Translator = Callable[[], dict[str, Any]]
 Actor = Callable[[int, list[str], dict[str, Any], dict[str, Any]], dict[str, Any]]
 Observer = Callable[[dict[str, Any], dict[str, Any]], Any]
 MultiCardObserver = Callable[[dict[str, Any], dict[str, Any], int], dict[str, Any]]
@@ -106,6 +109,7 @@ def run_review_generation_graph(
     observer: Observer,
     plan: dict[str, Any],
     curator: Curator | None = None,
+    translator: Translator | None = None,
     multi_card_observer: MultiCardObserver | None = None,
     merge_repair: MergeRepair | None = None,
     max_attempts: int | None = None,
@@ -128,6 +132,7 @@ def run_review_generation_graph(
         "repair_feedback": [],
         "feedback_history": [],
         "curator_context": {},
+        "translation_context": {},
         "merge_plan": {"passed": True, "mergeGroups": []},
         "merge_round": 0,
         "max_merge_rounds": bounded_merge_rounds,
@@ -153,6 +158,7 @@ def run_review_generation_graph(
             tracked_actor,
             observer,
             curator=curator,
+            translator=translator,
             multi_card_observer=multi_card_observer,
             merge_repair=merge_repair,
             on_progress=on_progress,
@@ -203,6 +209,7 @@ def build_review_generation_graph(
     observer: Observer,
     *,
     curator: Curator | None = None,
+    translator: Translator | None = None,
     multi_card_observer: MultiCardObserver | None = None,
     merge_repair: MergeRepair | None = None,
     on_progress: ProgressCallback | None = None,
@@ -219,6 +226,16 @@ def build_review_generation_graph(
         workflow.add_node(
             "curator",
             lambda state: curator_progress_node(state, curator, on_progress, total_steps=total_steps),
+        )
+    if translator is not None:
+        workflow.add_node(
+            "translator",
+            lambda state: translation_progress_node(
+                state,
+                translator,
+                on_progress,
+                has_curator=has_curator,
+            ),
         )
     workflow.add_node(
         "actor",
@@ -275,7 +292,9 @@ def build_review_generation_graph(
     )
 
     workflow.set_entry_point("planner")
-    workflow.add_edge("planner", "curator" if curator is not None else "actor")
+    workflow.add_edge("planner", "translator" if translator is not None else "curator" if curator is not None else "actor")
+    if translator is not None:
+        workflow.add_edge("translator", "curator" if curator is not None else "actor")
     if curator is not None:
         workflow.add_edge("curator", "actor")
     workflow.add_edge("actor", "observer")
@@ -379,6 +398,51 @@ def curator_progress_node(
             if completed
             else str(context.get("error") or "知识发现不可用")[:500]
         ),
+    )
+    return result
+
+
+def translation_progress_node(
+    state: ReviewGenerationState,
+    translator: Translator,
+    on_progress: ProgressCallback | None,
+    *,
+    has_curator: bool,
+) -> ReviewGenerationState:
+    """检测视频语言，并在需要时生成保留 evidenceId 的中文工作副本。"""
+    start_percent = 10 if has_curator else 20
+    emit_progress(
+        on_progress,
+        stageCode="review.translation.detect",
+        stageLabel="检测视频语言",
+        message="正在判断学习视频是否需要翻译为中文",
+        status="RUNNING",
+        currentStep=2,
+        totalSteps=7 if has_curator else 6,
+        percent=start_percent,
+        attempt=0,
+        maxAttempts=int(state.get("max_attempts") or 1),
+    )
+    result = translation_node(state, translator)
+    context = dict(result.get("translation_context") or {})
+    translated = context.get("status") == "COMPLETED"
+    failed = context.get("status") == "FAILED"
+    emit_progress(
+        on_progress,
+        stageCode="review.translation",
+        stageLabel="翻译外语字幕" if translated else "跳过翻译" if not failed else "翻译未完成",
+        message=(
+            f"已将 {int(context.get('translatedEvidenceCount') or 0)} 条外语视频证据翻译为中文"
+            if translated
+            else str(context.get("reason") or "当前资料无需翻译")
+        ),
+        status="COMPLETED" if translated else "SKIPPED" if not failed else "DEGRADED",
+        currentStep=2,
+        totalSteps=7 if has_curator else 6,
+        percent=13 if has_curator else 23,
+        attempt=0,
+        maxAttempts=int(state.get("max_attempts") or 1),
+        detail=str(context.get("detail") or "")[:500] or None,
     )
     return result
 
@@ -680,6 +744,13 @@ def multi_card_observer_node(
 ) -> ReviewGenerationState:
     """只生成结构化合并计划；没有合并组时发布最后一次完整有效结果。"""
     candidate = dict(state.get("candidate") or {})
+    last_result = state.get("last_valid_result")
+    if bool(getattr(last_result, "needs_manual_review", False)):
+        return {
+            "merge_plan": {"passed": False, "mergeGroups": []},
+            "result": last_result,
+            "status": "COMPLETED",
+        }
     cards = candidate.get("cards")
     if multi_card_observer is None or not isinstance(cards, list) or len(cards) <= 1:
         return {
@@ -758,7 +829,8 @@ def merge_repair_node(
 def curator_node(state: ReviewGenerationState, curator: Curator) -> ReviewGenerationState:
     """调用一次候选发现；失败只标记降级，不消耗复习模型卡片修复次数。"""
     try:
-        context = dict(curator() or {})
+        translation_context = dict(state.get("translation_context") or {})
+        context = dict((curator(translation_context) if translation_context else curator()) or {})
         context.setdefault("status", "COMPLETED")
     except Exception as exc:  # noqa: BLE001 - Curator 不可用时保留原有生成能力。
         context = {
@@ -774,7 +846,31 @@ def curator_node(state: ReviewGenerationState, curator: Curator) -> ReviewGenera
     if unit_count > 0:
         # 仅记录候选数量供进度展示，不把候选数转换成卡片截断上限。
         plan["curatorKnowledgeUnitCount"] = unit_count
+    translation_context = dict(state.get("translation_context") or {})
+    if translation_context:
+        context["translation"] = translation_context
     return {"plan": plan, "curator_context": context, "status": "GENERATING"}
+
+
+def translation_node(state: ReviewGenerationState, translator: Translator) -> ReviewGenerationState:
+    """执行可降级翻译；失败时保留原始证据继续生成并公开诊断。"""
+    try:
+        context = dict(translator() or {})
+        context.setdefault("status", "SKIPPED")
+    except Exception as exc:  # noqa: BLE001 - 翻译失败不能让整份学习资料永久卡住。
+        context = {
+            "status": "FAILED",
+            "reason": "外语视频翻译未完成，已保留原文继续生成",
+            "detail": "；".join(diagnostics_from_exception(exc)),
+            "translatedSnippets": {},
+        }
+    curator_context = dict(state.get("curator_context") or {})
+    curator_context["translation"] = context
+    return {
+        "translation_context": context,
+        "curator_context": curator_context,
+        "status": "CURATING" if context.get("status") == "COMPLETED" else "GENERATING",
+    }
 
 
 def repair_node(state: ReviewGenerationState) -> ReviewGenerationState:
@@ -815,8 +911,8 @@ def route_after_merge_repair(state: ReviewGenerationState) -> str:
 
 def current_model_name(state: ReviewGenerationState) -> str:
     """从生成计划读取当前实际模型，进度和降级说明不得伪装成固定供应商。"""
-    model_name = str((state.get("plan") or {}).get("llmModel") or "gpt-5.6-terra").strip()
-    return model_name or "gpt-5.6-terra"
+    model_name = str((state.get("plan") or {}).get("llmModel") or DEFAULT_GPT_DEEPSEEK_MODEL).strip()
+    return model_name or DEFAULT_GPT_DEEPSEEK_MODEL
 
 
 def route_after_repair(state: ReviewGenerationState) -> str:

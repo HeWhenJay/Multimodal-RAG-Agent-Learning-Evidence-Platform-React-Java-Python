@@ -25,8 +25,7 @@ Kafka 不可用时由 PostgreSQL 耐久任务 worker 执行同一索引状态机
 - 索引实际并发由 `RAG_KAFKA_HANDLER_CONCURRENCY` 限制，不再取决于
   `rag.material.index.request.v1` 的分区数。生产环境仍可按吞吐和 consumer 实例数规划 topic 分区，
   但本机单分区无需为了线程池并发而不可逆扩容。
-- promote 成功先完成资料终态写回和 offset 提交，再由 `RAG_REVIEW_SYNC_WORKERS` 独立线程池执行
-  LangExtract 与复习卡片 LLM；复习生成不会占住 promote-result 分区。
+- promote 成功只完成资料终态写回和 offset 提交，不再调度复习生成；用户在学习模块确认后才进入复习域。
 - `rag_index_job.locked_by/lease_until` 是 Kafka 与 local 索引共用的数据库执行围栏。重复投递在租约内只等待，
   worker 定时续租；失租后旧执行不得继续写资料元数据、staging 终态或 DLQ。local worker 每轮领取数不超过
   当前执行槽，避免任务尚在线程池排队时租约已经过期。
@@ -71,4 +70,4 @@ Kafka 不可用时由 PostgreSQL 耐久任务 worker 执行同一索引状态机
 | `RAG_TASK_WORKER_CONCURRENCY` | `9` | 查询/local 索引 CPU/内存密集耐久任务并发槽 |
 | `RAG_TASK_WORKER_LEASE_SECONDS` | `120` | durable worker 任务租约时长 |
 | `RAG_QUERY_TASK_TTL_SECONDS` | `1800` | 未完成查询任务转为 `EXPIRED` 的时间 |
-| `RAG_REVIEW_SYNC_WORKERS` | `16` | 索引终态后自动复习生成 I/O 线程数 |
+| `RAG_REVIEW_SYNC_WORKERS` | `16` | 旧部署兼容参数；索引终态已不再自动复习 |

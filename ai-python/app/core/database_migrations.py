@@ -23,6 +23,10 @@ PYTHON_MIGRATIONS = (
     "20260805_0200_optimize_review_query_indexes.sql",
     "20260807_0100_add_remote_video_platform_import_guard.sql",
     "20260807_0200_expand_review_card_hint.sql",
+    "20260905_0100_add_review_card_quality_state.sql",
+    "20260906_0100_create_review_card_rewrite_task.sql",
+    "20260907_0100_create_learning_knowledge_points.sql",
+    "20260907_0200_fix_remote_video_platform_import_guard.sql",
 )
 PYTHON_MIGRATION_LOCK_KEY = 6842476948943452609
 

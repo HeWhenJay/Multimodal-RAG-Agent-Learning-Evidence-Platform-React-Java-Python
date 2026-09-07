@@ -15,6 +15,7 @@ from app.schemas.rag_control import (
     RagMaterialResponse,
 )
 from app.services.rag_control_service import RagControlService
+from app.services.remote_video_import import BilibiliPage, BilibiliTextFragmentPageResolver
 
 
 def material_record(*, status: str = "PENDING", url: str = "https://www.bilibili.com/video/BV1xx411c7mD") -> MaterialRecord:
@@ -108,7 +109,11 @@ class DouyinRemoteVideoTransaction(RemoteVideoTransaction):
         return self.current
 
 
-def service_for(transaction: RemoteVideoTransaction) -> RagControlService:
+def service_for(
+    transaction: RemoteVideoTransaction,
+    *,
+    bilibili_page_resolver: BilibiliTextFragmentPageResolver | None = None,
+) -> RagControlService:
     """注入最小依赖，避免测试连接数据库或模型。"""
     return RagControlService(
         repository=RemoteVideoRepository(transaction),
@@ -116,6 +121,7 @@ def service_for(transaction: RemoteVideoTransaction) -> RagControlService:
         parser_router=object(),
         object_storage=object(),
         task_repository=object(),
+        bilibili_page_resolver=bilibili_page_resolver,
     )
 
 
@@ -259,6 +265,54 @@ def test_remote_video_batch_accepts_more_than_two_urls_and_reports_partial_resul
     ]
 
 
+def test_remote_video_batch_resolves_distinct_pages_from_bilibili_text_fragments(monkeypatch) -> None:
+    """同一 BV 的不同分集文字锚点应分别入队，不得按遗留的 p=10 判重。"""
+    resolver = BilibiliTextFragmentPageResolver(
+        lambda _video_id: [
+            BilibiliPage(10, "第一章-机器学习概述-09.机器学习_特征工程介绍"),
+            BilibiliPage(12, "第一章-机器学习概述-11.机器学习_模型拟合问题"),
+            BilibiliPage(13, "第一章-机器学习概述-12.机器学习_环境搭建"),
+        ]
+    )
+    service = service_for(RemoteVideoTransaction(), bilibili_page_resolver=resolver)
+    enqueued_urls: list[str] = []
+
+    def enqueue(remote, _high_precision: bool, user_id: str):
+        enqueued_urls.append(remote.canonical_url)
+        return RagMaterialResponse(
+            id=len(enqueued_urls),
+            title=remote.placeholder_title,
+            userId=user_id,
+            documentType="mp4",
+            source=remote.platform,
+            status="PENDING",
+            storageType="remote",
+            publicUrl=remote.canonical_url,
+        ), True
+
+    monkeypatch.setattr(service, "_enqueue_remote_video", enqueue)
+    response = service.import_remote_videos(
+        RagIndexRemoteVideoBatchPublicRequest(
+            text="\n".join([
+                "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=第一章%2D机器-,学习,-概述%2D09.机器",
+                "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=机器学习概述%2D-,11.机器,-学习_模型",
+                "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=概述%2D12.机器-,学习,-_环境搭建",
+            ]),
+            confirmedAuthorized=True,
+        ),
+        "7",
+    )
+
+    assert enqueued_urls == [
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=12",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=13",
+    ]
+    assert response.queuedCount == 3
+    assert response.duplicateCount == 0
+    assert [item.status for item in response.items] == ["QUEUED", "QUEUED", "QUEUED"]
+
+
 def test_remote_video_batch_requires_an_extracted_url() -> None:
     """只有标题而没有链接的批次不能创建空任务。"""
     with pytest.raises(BusinessError, match="未识别到"):
@@ -266,6 +320,58 @@ def test_remote_video_batch_requires_an_extracted_url() -> None:
             RagIndexRemoteVideoBatchPublicRequest(text="这里只是一段标题", confirmedAuthorized=True),
             "7",
         )
+
+
+def test_remote_video_batch_rejects_unbounded_candidate_count() -> None:
+    """批量文本不能用大量候选制造无界数据库和网络工作。"""
+    repeated = "\n".join(
+        "https://www.bilibili.com/video/BV1xx411c7mD"
+        for _ in range(201)
+    )
+
+    with pytest.raises(BusinessError, match="每批最多接入 200"):
+        service_for(RemoteVideoTransaction()).import_remote_videos(
+            RagIndexRemoteVideoBatchPublicRequest(text=repeated, confirmedAuthorized=True),
+            "7",
+        )
+
+
+def test_remote_video_batch_limits_distinct_text_fragment_page_requests(monkeypatch) -> None:
+    """文字锚点最多访问固定数量的不同 BV，超出项逐条拒绝且不继续请求平台。"""
+    loaded: list[str] = []
+
+    def load_pages(video_id: str):
+        loaded.append(video_id)
+        return [BilibiliPage(2, "这是用于匹配的唯一标题")]
+
+    resolver = BilibiliTextFragmentPageResolver(load_pages)
+    service = service_for(RemoteVideoTransaction(), bilibili_page_resolver=resolver)
+    monkeypatch.setattr(
+        service,
+        "_enqueue_remote_video",
+        lambda remote, _high_precision, user_id: (
+            RagMaterialResponse(
+                id=len(loaded), title=remote.placeholder_title, userId=user_id,
+                documentType="mp4", source="bilibili", status="PENDING",
+                storageType="remote", publicUrl=remote.canonical_url,
+            ),
+            True,
+        ),
+    )
+    urls = [
+        f"https://www.bilibili.com/video/BV1xx411c7{i:02d}?p=1#:~:text=这是用于匹配的唯一标题"
+        for i in range(9)
+    ]
+
+    response = service.import_remote_videos(
+        RagIndexRemoteVideoBatchPublicRequest(text="\n".join(urls), confirmedAuthorized=True),
+        "7",
+    )
+
+    assert len(loaded) == 8
+    assert response.queuedCount == 8
+    assert response.rejectedCount == 1
+    assert "最多解析 8 个" in response.items[-1].message
 
 
 def test_remote_video_lookup_uses_transaction_advisory_lock() -> None:

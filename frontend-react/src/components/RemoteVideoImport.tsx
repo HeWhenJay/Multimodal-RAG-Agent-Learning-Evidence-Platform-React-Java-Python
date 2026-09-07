@@ -45,6 +45,7 @@ interface RemoteVideoUrlPreview {
 interface NormalizedRemoteVideoUrl {
   canonicalUrl: string | null;
   message: string;
+  deduplicationKey?: string;
 }
 
 const PREVIEW_ITEM_LIMIT = 8;
@@ -60,7 +61,7 @@ const DOUYIN_HOSTS = new Set([
 const BILIBILI_VIDEO_ID = /^(?:BV[0-9A-Za-z]{8,20}|av[0-9]+)$/i;
 const DOUYIN_VIDEO_ID = /^\d{5,32}$/;
 const DOUYIN_SHORT_CODE = /^[A-Za-z0-9_-]{2,80}$/;
-const HTTP_URL_PATTERN = /https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]+/gi;
+const HTTP_URL_PATTERN = /https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%\-\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+/gi;
 const TRAILING_PUNCTUATION = new Set('.,;:!?，。！？、；：)]}）】》」』}>'.split(''));
 
 // 公共视频链接入口支持批量粘贴，耗时解析由服务端队列在后台并发处理。
@@ -325,7 +326,8 @@ function previewRemoteVideoUrls(text: string): RemoteVideoUrlPreview {
       continue;
     }
 
-    if (seenCanonicalUrls.has(normalized.canonicalUrl)) {
+    const deduplicationKey = normalized.deduplicationKey || normalized.canonicalUrl;
+    if (seenCanonicalUrls.has(deduplicationKey)) {
       items.push({
         lineNumber: currentLineNumber,
         url,
@@ -335,7 +337,7 @@ function previewRemoteVideoUrls(text: string): RemoteVideoUrlPreview {
       continue;
     }
 
-    seenCanonicalUrls.add(normalized.canonicalUrl);
+    seenCanonicalUrls.add(deduplicationKey);
     items.push({
       lineNumber: currentLineNumber,
       url,
@@ -398,7 +400,21 @@ function normalizeRemoteVideoUrl(value: string): NormalizedRemoteVideoUrl {
   if (pageResult.page && pageResult.page > 1) {
     canonicalUrl.searchParams.set('p', String(pageResult.page));
   }
-  return { canonicalUrl: canonicalUrl.toString(), message: '' };
+  const textFragment = bilibiliTextFragmentKey(parsed.hash);
+  return {
+    canonicalUrl: canonicalUrl.toString(),
+    message: '',
+    deduplicationKey: textFragment ? `${canonicalUrl.toString()}#:~:${textFragment}` : undefined
+  };
+}
+
+// 分集标题锚点由后端匹配公开分集清单；本地预检先按不同锚点保留候选项。
+function bilibiliTextFragmentKey(hash: string) {
+  const marker = ':~:';
+  const markerIndex = hash.indexOf(marker);
+  if (markerIndex < 0) return '';
+  const directives = new URLSearchParams(hash.slice(markerIndex + marker.length));
+  return directives.getAll('text').map((value) => value.trim()).filter(Boolean).join('&text=');
 }
 
 // 抖音短链由后端固定 MCP 解析，前端不跟随重定向；完整页统一转换为作品地址。

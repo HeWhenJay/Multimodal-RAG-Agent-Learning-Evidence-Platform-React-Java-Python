@@ -46,6 +46,7 @@ venv/
 .conda/
 conda-meta/
 ai-python/config/application.local.yml
+ai-python/config/gpt-deepseek.local.yml
 
 # Local storage
 .local/

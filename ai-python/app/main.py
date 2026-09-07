@@ -20,9 +20,11 @@ from fastapi.responses import JSONResponse
 from app.api.agent import router as agent_router
 from app.api.auth import router as auth_router
 from app.api.logs import router as logs_router
+from app.api.learning import router as learning_router
 from app.api.page_data import router as page_data_router
 from app.api.rag_control import router as rag_control_router
 from app.api.review import router as review_router
+from app.core.health import build_readiness_report, liveness_report
 from app.core.result import BusinessError, Result
 
 
@@ -41,7 +43,7 @@ async def handle_business_error(_: Request, error: BusinessError) -> JSONRespons
 @app.exception_handler(RequestValidationError)
 async def handle_request_validation_error(request: Request, error: RequestValidationError):
     """将公开认证、RAG 和复习参数错误转换为既有 `Result` 信封。"""
-    if request.url.path.startswith(("/api/auth", "/api/rag", "/api/agent", "/api/reviews")):
+    if request.url.path.startswith(("/api/auth", "/api/rag", "/api/agent", "/api/reviews", "/api/learning")):
         return JSONResponse(status_code=200, content=Result.failure(public_validation_message(error)).model_dump())
     return await request_validation_exception_handler(request, error)
 
@@ -78,12 +80,28 @@ def public_validation_message(error: RequestValidationError) -> str:
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "service": "ai-python-rag"}
+    """Keep the existing lightweight health contract for compatibility."""
+    return liveness_report()
+
+
+@app.get("/health/live")
+def health_live() -> dict:
+    """Process liveness probe; external dependency failures do not affect it."""
+    return liveness_report()
+
+
+@app.get("/health/ready")
+def health_ready() -> JSONResponse:
+    """Dependency and supervised-worker readiness probe for traffic routing."""
+    report = build_readiness_report()
+    status_code = 200 if report["status"] == "ready" else 503
+    return JSONResponse(status_code=status_code, content=report)
 
 
 app.include_router(agent_router)
 app.include_router(auth_router)
 app.include_router(logs_router)
+app.include_router(learning_router)
 app.include_router(page_data_router)
 app.include_router(rag_control_router)
 app.include_router(review_router)

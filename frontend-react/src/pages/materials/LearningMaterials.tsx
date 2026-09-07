@@ -1,5 +1,6 @@
-import { FileSearch, FileUp, Filter, Images, Loader2, Plus, RefreshCw, RotateCcw, ScanLine, Wrench } from 'lucide-react';
+import { ArrowRight, FileSearch, FileUp, Filter, Images, Loader2, Plus, RefreshCw, RotateCcw, ScanLine, Wrench } from 'lucide-react';
 import { useCallback, useEffect, useState, type DragEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { fetchMaterials, indexText, reindexMaterial } from '../../api/rag';
 import type { LearningMaterial, RagProgress } from '../../api/types';
 import { RemoteVideoImport } from '../../components/RemoteVideoImport';
@@ -113,8 +114,8 @@ export function LearningMaterials() {
     <div className="page-stack">
       <section className="page-heading">
         <div>
-          <h2>学习资料</h2>
-          <p>Markdown、PDF、Word、PPT、字幕、转写文本与课程视频入口</p>
+          <h2>学习</h2>
+          <p>提炼资料知识点，核对原始文字，再决定是否加入复习</p>
         </div>
         <button className="ghost-action" onClick={() => void refresh()} disabled={actionBusy}>
           <RefreshCw size={17} />
@@ -150,7 +151,7 @@ export function LearningMaterials() {
           >
             {uploading ? <Loader2 className="spin" size={30} /> : <FileUp size={30} />}
             <strong>{draggingFile ? '松开鼠标开始上传' : 'PDF / DOC / PPT / XLSX / TXT / SRT / VTT / 图片 / 视频'}</strong>
-            <span>拖入文件或点击选择，视频会继续抽取字幕和关键帧 evidence</span>
+            <span>拖入文件或点击选择，视频会提取字幕和关键帧文字用于知识整理</span>
             <input
               type="file"
               accept={MATERIAL_FILE_ACCEPT}
@@ -231,6 +232,11 @@ export function LearningMaterials() {
               <div className="material-meta">
                 <span className={`status-pill ${item.status === 'READY' ? 'indexed' : ''}`}>{formatStatus(item.status)}</span>
                 <strong>{item.chunkCount} 个切块</strong>
+                {['READY', 'PARTIAL'].includes(item.status) ? (
+                  <Link className="outline-action material-learn-link" to={`/materials/${item.id}/learn`}>
+                    整理知识点<ArrowRight size={15} />
+                  </Link>
+                ) : null}
                 {item.storageType !== 'manual' && (
                   <div className="material-actions">
                     <button className="icon-button tiny" onClick={() => submitReindex(item, false)} disabled={actionBusy} aria-label="重建索引" title="重建索引">

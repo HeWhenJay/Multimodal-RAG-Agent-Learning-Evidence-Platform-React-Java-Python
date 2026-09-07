@@ -14,6 +14,8 @@ from pydantic import ValidationError
 from app.core.result import BusinessError
 from app.schemas.kafka import RemoteVideoSourceRef
 from app.services.remote_video_import import (
+    BilibiliPage,
+    BilibiliTextFragmentPageResolver,
     RemoteVideoPermanentError,
     RemoteVideoTaskDeadline,
     RemoteVideoTaskTimeoutError,
@@ -54,6 +56,65 @@ def test_share_text_extracts_bilibili_url_and_preserves_page() -> None:
     assert extracted[0].line_number == 1
     assert extracted[0].value.endswith("vd_source=2fdd0f5bf8a8fb91092ac355f273d485")
     assert remote.canonical_url == "https://www.bilibili.com/video/BV1yT411H7YK?p=32"
+
+
+def test_bilibili_text_fragments_resolve_the_real_pages_and_share_one_page_list_request() -> None:
+    """复制选中文字生成的链接要按分集标题校正失真的当前播放页。"""
+    urls = [
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=第一章%2D机器-,学习,-概述%2D09.机器",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=机器学习概述%2D-,11.机器,-学习_模型",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=概述%2D12.机器-,学习,-_环境搭建",
+    ]
+    calls: list[str] = []
+
+    def load_pages(video_id: str) -> list[BilibiliPage]:
+        calls.append(video_id)
+        return [
+            BilibiliPage(10, "第一章-机器学习概述-09.机器学习_特征工程介绍"),
+            BilibiliPage(11, "第一章-机器学习概述-10.上午内容回顾"),
+            BilibiliPage(12, "第一章-机器学习概述-11.机器学习_模型拟合问题"),
+            BilibiliPage(13, "第一章-机器学习概述-12.机器学习_环境搭建"),
+        ]
+
+    resolver = BilibiliTextFragmentPageResolver(load_pages)
+    extracted = extract_remote_video_urls("\n".join(urls))
+    resolved = [resolver.resolve(item.value, validate_remote_video_url(item.value)) for item in extracted]
+
+    assert [item.line_number for item in extracted] == [1, 2, 3]
+    assert [item.page for item in resolved] == [10, 12, 13]
+    assert [item.canonical_url for item in resolved] == [
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=12",
+        "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=13",
+    ]
+    assert calls == ["BV1Fzszz4Ek7"]
+
+
+def test_bilibili_text_fragment_rejects_the_explicit_page_when_title_is_ambiguous() -> None:
+    """短文本同时命中多个标题时不能猜测目标分 P 或复用复制时所在页面。"""
+    url = "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=机器学习模型"
+    resolver = BilibiliTextFragmentPageResolver(
+        lambda _video_id: [
+            BilibiliPage(10, "机器学习模型特征工程"),
+            BilibiliPage(12, "机器学习模型拟合"),
+        ]
+    )
+
+    with pytest.raises(BusinessError, match="无法根据链接中的标题确定"):
+        resolver.resolve(url, validate_remote_video_url(url))
+
+
+def test_bilibili_text_fragment_rejects_when_page_list_is_unavailable() -> None:
+    """官方分集清单失败时必须明确拒绝，不能再次把不同分集按遗留 p 参数判重。"""
+    url = "https://www.bilibili.com/video/BV1Fzszz4Ek7?p=10#:~:text=机器学习概述%2D-,11.机器,-学习_模型"
+
+    def unavailable(_video_id: str) -> list[BilibiliPage]:
+        raise TimeoutError("network timeout")
+
+    resolver = BilibiliTextFragmentPageResolver(unavailable)
+
+    with pytest.raises(BusinessError, match="分集信息暂时无法读取"):
+        resolver.resolve(url, validate_remote_video_url(url))
 
 
 def test_douyin_video_url_is_canonicalized_without_tracking_parameters() -> None:

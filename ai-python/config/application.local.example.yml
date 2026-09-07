@@ -6,6 +6,14 @@ server:
   port: ${AI_SERVICE_PORT:8090}
   reload: ${AI_SERVICE_RELOAD:true}
 
+health:
+  readiness:
+    timeout-seconds: ${HEALTH_READINESS_TIMEOUT_SECONDS:5}
+
+learning:
+  # 多实例部署需通过环境变量提供同一高熵密钥；不要把真实值提交到仓库。
+  media-signing-secret: ${LEARNING_MEDIA_SIGNING_SECRET:}
+
 llm:
   # I/O 密集型在线模型调用的进程级线程数，本机可按账号配额和网络容量调整。
   io-max-workers: ${LLM_IO_MAX_WORKERS:16}
@@ -55,29 +63,6 @@ rag:
     min-similarity: ${RAG_TEXT_CORRECTION_MIN_SIMILARITY:0.55}
 
 review:
-  llm:
-    # 只在用户环境变量中配置 REVIEW_LLM_API_KEY；请求默认走本机 OpenAI-compatible 中转。
-    model: ${REVIEW_LLM_MODEL:gpt-5.6-terra}
-    reasoning-effort: ${REVIEW_LLM_REASONING_EFFORT:max}
-    thinking-enabled: ${REVIEW_LLM_THINKING_ENABLED:true}
-    base-url: ${REVIEW_LLM_BASE_URL:http://localhost:58966/v1}
-    api-key: ${REVIEW_LLM_API_KEY:}
-    fallback:
-      enabled: ${REVIEW_LLM_FALLBACK_ENABLED:true}
-      model: ${REVIEW_LLM_FALLBACK_MODEL:deepseek-v4-flash}
-      base-url: ${REVIEW_LLM_FALLBACK_BASE_URL:https://api.deepseek.com}
-      api-key: ${REVIEW_LLM_FALLBACK_API_KEY:}
-    timeout-seconds: ${REVIEW_EXTRACTION_TIMEOUT_SECONDS:615}
-    max-in-flight: ${REVIEW_DEEPSEEK_MAX_IN_FLIGHT:16}
-    cockpit:
-      retry-enabled: ${REVIEW_COCKPIT_RETRY_ENABLED:true}
-      stream-open-timeout-seconds: ${REVIEW_COCKPIT_STREAM_OPEN_TIMEOUT_SECONDS:180}
-      stream-idle-timeout-seconds: ${REVIEW_COCKPIT_STREAM_IDLE_TIMEOUT_SECONDS:240}
-      bootstrap-retries: ${REVIEW_COCKPIT_BOOTSTRAP_RETRIES:1}
-      request-retries: ${REVIEW_COCKPIT_REQUEST_RETRIES:1}
-      retry-base-delay-ms: ${REVIEW_COCKPIT_RETRY_BASE_DELAY_MS:300}
-      retry-max-delay-ms: ${REVIEW_COCKPIT_RETRY_MAX_DELAY_MS:1500}
-      keepalive-seconds: ${REVIEW_COCKPIT_KEEPALIVE_SECONDS:15}
   langextract:
     enabled: ${REVIEW_LANGEXTRACT_ENABLED:true}
     extraction-passes: ${REVIEW_LANGEXTRACT_EXTRACTION_PASSES:2}
@@ -95,6 +80,7 @@ workers:
   rag-task:
     concurrency: ${RAG_TASK_WORKER_CONCURRENCY:9}
   review-sync:
+    # 旧部署兼容项；RAG 终态不再自动生成复习卡片。
     max-workers: ${RAG_REVIEW_SYNC_WORKERS:16}
   review-task:
     enabled: ${REVIEW_TASK_WORKER_ENABLED:true}

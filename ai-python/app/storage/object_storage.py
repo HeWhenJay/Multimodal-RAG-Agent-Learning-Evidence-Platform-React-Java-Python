@@ -19,6 +19,9 @@ from uuid import uuid4
 from app.core.result import BusinessError
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
 @dataclass(frozen=True)
 class StoredObject:
     """上传成功后的对象定位信息。"""
@@ -99,8 +102,7 @@ class LocalRagObjectStorage:
     storage_type = "local"
 
     def __init__(self, root: str | Path | None = None) -> None:
-        configured = root or os.getenv("EVIDENCE_UPLOAD_ROOT", "uploads/rag")
-        self.root = Path(configured).expanduser().resolve()
+        self.root = resolve_local_storage_root(root)
 
     def store_file(
         self,
@@ -516,7 +518,7 @@ def download_storage_source(
     filename = getattr(source_ref, "filename", None)
     content_type = getattr(source_ref, "contentType", None)
     if storage_type == "local":
-        root = Path(os.getenv("EVIDENCE_UPLOAD_ROOT", "uploads/rag")).expanduser().resolve()
+        root = resolve_local_storage_root()
         source = getattr(source_ref, "sourcePath", None)
         if not source:
             raise BusinessError("当前索引任务没有本地原文件路径")
@@ -546,6 +548,15 @@ def download_storage_source(
             opened._sidecar_paths = downloader(video_object_key=key, user_id=user_id, target_video=opened.path)
         return opened
     raise BusinessError("索引任务的存储类型不受支持")
+
+
+def resolve_local_storage_root(configured: str | Path | None = None) -> Path:
+    """Resolve relative upload roots against the repository, independent of process CWD."""
+    value = configured or os.getenv("EVIDENCE_UPLOAD_ROOT", "uploads/rag")
+    root = Path(value).expanduser()
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    return root.resolve()
 
 
 def is_video_filename(filename: str | None) -> bool:

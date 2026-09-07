@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from app.main import app
+from app.api.learning import get_learning_service
+from app.core.current_user import get_current_user
+from app.learning.service import LearningMediaSource
+from app.schemas.auth import AuthUserResponse
+from fastapi.testclient import TestClient
 
 
 def test_public_api_surface_contains_all_frontend_rag_routes() -> None:
@@ -23,6 +28,11 @@ def test_public_api_surface_contains_all_frontend_rag_routes() -> None:
         "/api/rag/query/history",
         "/api/rag/query/tasks",
         "/api/rag/query/tasks/{task_id}",
+        "/api/learning/materials/{material_id}",
+        "/api/learning/media/{material_id}",
+        "/api/learning/points/{point_id}",
+        "/api/learning/materials/{material_id}/review-preview",
+        "/api/learning/review-confirm",
     }.issubset(paths)
 
 
@@ -31,6 +41,46 @@ def test_no_legacy_internal_http_routes_are_registered() -> None:
     paths = registered_paths()
 
     assert not any(path.startswith("/internal/") for path in paths)
+
+
+def test_learning_validation_errors_use_public_result_envelope() -> None:
+    """学习接口的请求校验失败不能泄露 FastAPI 默认 422 结构。"""
+    app.dependency_overrides[get_current_user] = lambda: AuthUserResponse(
+        id=7, account="learner", displayName="学习用户", role="USER"
+    )
+    try:
+        response = TestClient(app).post("/api/learning/materials/12/review-preview", json={"pointIds": []})
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+    assert response.status_code == 200
+    assert response.json()["code"] == 0
+    assert response.json()["msg"] == "请求参数不合法"
+
+
+def test_learning_media_endpoint_supports_video_range_requests(tmp_path) -> None:
+    """本地上传视频必须支持浏览器按字节读取，避免点击时间链接时下载整段视频。"""
+    video = tmp_path / "lesson.mp4"
+    video.write_bytes(b"video-bytes")
+
+    class Service:
+        def open_media(self, material_id: int, ticket: str):
+            assert material_id == 12
+            assert ticket == "a" * 16
+            return LearningMediaSource(video, None, "lesson.mp4", "video/mp4")
+
+    app.dependency_overrides[get_learning_service] = Service
+    try:
+        response = TestClient(app).get(
+            f"/api/learning/media/12?ticket={'a' * 16}",
+            headers={"Range": "bytes=1-4"},
+        )
+    finally:
+        app.dependency_overrides.pop(get_learning_service, None)
+
+    assert response.status_code == 206
+    assert response.content == b"ideo"
+    assert response.headers["content-range"] == "bytes 1-4/11"
 
 
 def registered_paths() -> set[str]:

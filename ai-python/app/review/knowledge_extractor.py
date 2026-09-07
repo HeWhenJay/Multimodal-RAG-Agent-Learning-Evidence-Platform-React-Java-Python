@@ -11,8 +11,17 @@ import os
 import re
 import time
 from typing import Any
+import unicodedata
 
 from app.core.environment import read_process_or_windows_user_environment
+from app.core.gpt_deepseek_config import (
+    DEFAULT_BASE_URL as GPT_DEEPSEEK_DEFAULT_BASE_URL,
+    DEFAULT_FALLBACK_BASE_URL as GPT_DEEPSEEK_DEFAULT_FALLBACK_BASE_URL,
+    DEFAULT_FALLBACK_MODEL as GPT_DEEPSEEK_DEFAULT_FALLBACK_MODEL,
+    DEFAULT_MODEL as GPT_DEEPSEEK_DEFAULT_MODEL,
+    DEFAULT_REASONING_EFFORT as GPT_DEEPSEEK_DEFAULT_REASONING_EFFORT,
+    load_gpt_deepseek_settings,
+)
 from app.core.io_concurrency import configured_cpu_workers, configured_io_workers, process_io_limiter, run_llm_io
 from app.review.cockpit_retry import call_cockpit_with_retry, cockpit_retry_policy
 from app.review.generation_graph import (
@@ -31,16 +40,18 @@ from prompts.review import (
     review_merge_repair_user_prompt,
     review_multi_card_observer_system_prompt,
     review_multi_card_observer_user_prompt,
+    review_video_translation_system_prompt,
+    review_video_translation_user_prompt,
 )
 
 
 logger = logging.getLogger(__name__)
-REVIEW_LLM_MODEL = "gpt-5.6-terra"
-REVIEW_LLM_REASONING_EFFORT = "max"
-REVIEW_LLM_BASE_URL = "http://localhost:58966/v1"
+REVIEW_LLM_MODEL = GPT_DEEPSEEK_DEFAULT_MODEL
+REVIEW_LLM_REASONING_EFFORT = GPT_DEEPSEEK_DEFAULT_REASONING_EFFORT
+REVIEW_LLM_BASE_URL = GPT_DEEPSEEK_DEFAULT_BASE_URL
 REVIEW_LLM_THINKING_ENABLED = True
-REVIEW_LLM_FALLBACK_MODEL = "deepseek-v4-flash"
-REVIEW_LLM_FALLBACK_BASE_URL = "https://api.deepseek.com"
+REVIEW_LLM_FALLBACK_MODEL = GPT_DEEPSEEK_DEFAULT_FALLBACK_MODEL
+REVIEW_LLM_FALLBACK_BASE_URL = GPT_DEEPSEEK_DEFAULT_FALLBACK_BASE_URL
 TIMECODE_TOKEN_PATTERN = r"\d{1,2}:\d{2}(?::\d{2})?(?:[,.]\d{1,3})?"
 TIMECODE_RANGE_PATTERN = (
     rf"\s*[\[(]?{TIMECODE_TOKEN_PATTERN}"
@@ -95,6 +106,8 @@ class KnowledgePoint:
     answer: str
     hint: str | None
     evidence_refs: tuple[Evidence, ...]
+    quality_status: str = "PASSED"
+    quality_feedback: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +122,7 @@ class ExtractionResult:
     summary: str | None = None
     generation_attempts: int = 0
     quality_feedback: tuple[str, ...] = ()
+    needs_manual_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -209,10 +223,20 @@ class KnowledgePointExtractor:
                 ),
             )
             outcome = run_review_generation_graph(
-                curator=(lambda: self._curate_material(material, cleaned)) if langextract_enabled else None,
-                actor=lambda attempt, feedback, previous_candidate, curator_context: self._generate_model_payload(
+                translator=lambda: self._translate_foreign_video(
                     material,
                     cleaned,
+                    progress_callback=progress_callback,
+                ),
+                curator=(
+                    lambda translation_context: self._curate_material(
+                        material,
+                        translated_review_evidences(cleaned, translation_context),
+                    )
+                ) if langextract_enabled else None,
+                actor=lambda attempt, feedback, previous_candidate, curator_context: self._generate_model_payload(
+                    material,
+                    translated_review_evidences(cleaned, curator_context),
                     source_questions=source_questions,
                     curator_context=curator_context,
                     attempt=attempt,
@@ -224,7 +248,7 @@ class KnowledgePointExtractor:
                 ),
                 observer=lambda payload, curator_context: self._validate_model_result(
                     material,
-                    cleaned,
+                    translated_review_evidences(cleaned, curator_context),
                     payload,
                     source_questions=source_questions,
                     curator_context=curator_context,
@@ -259,7 +283,7 @@ class KnowledgePointExtractor:
                 },
                 on_progress=progress_callback,
             )
-            modeled = outcome.result
+            modeled = restore_original_review_evidences(outcome.result, cleaned)
             return replace(
                 modeled,
                 is_learning_content=True,
@@ -425,6 +449,64 @@ class KnowledgePointExtractor:
         context = build_production_curator_context(result)
         context["llmModel"] = getattr(curator, "active_model_name", self.model)
         return context
+
+    def _translate_foreign_video(
+        self,
+        material: LearningMaterialContext,
+        evidences: list[Evidence],
+        *,
+        progress_callback: ProgressCallback | None,
+    ) -> dict[str, Any]:
+        """仅为非中文授课视频创建中文 evidence 工作副本。"""
+        if not foreign_video_needs_translation(material, evidences):
+            return {
+                "status": "SKIPPED",
+                "reason": "当前资料不是非中文授课视频，无需翻译",
+                "translatedSnippets": {},
+                "translatedEvidenceCount": 0,
+            }
+        translated: dict[str, str] = {}
+        batches = split_translation_evidence_batches(evidences)
+        for batch_index, batch in enumerate(batches, start=1):
+            payload = self._request_json_completion(
+                system_prompt=review_video_translation_system_prompt(),
+                user_prompt=review_video_translation_user_prompt(
+                    [
+                        {"evidenceId": item.evidenceId, "text": item.snippet}
+                        for item in batch
+                    ]
+                ),
+                attempt=1,
+                progress_callback=progress_callback,
+                progress_stage_code="review.translation",
+                progress_current_step=2,
+                progress_total_steps=7,
+                progress_percent=min(13, 10 + batch_index),
+            )
+            raw_translations = payload.get("translations")
+            if not isinstance(raw_translations, list):
+                raise ReviewExtractionError("外语视频翻译未返回 translations 数组")
+            expected_ids = {item.evidenceId for item in batch}
+            for item in raw_translations:
+                if not isinstance(item, dict):
+                    continue
+                evidence_id = str(item.get("evidenceId") or "").strip()
+                text = normalize_markdown_text(item.get("text"), 1600)
+                if evidence_id in expected_ids and text:
+                    translated[evidence_id] = text
+            missing_ids = [item.evidenceId for item in batch if item.evidenceId not in translated]
+            if missing_ids:
+                raise ReviewExtractionError(
+                    "外语视频翻译遗漏了部分 evidence",
+                    diagnostics=[f"翻译遗漏 evidenceId：{'、'.join(missing_ids[:12])}"],
+                )
+        return {
+            "status": "COMPLETED",
+            "reason": "非中文授课视频已翻译为中文工作副本",
+            "translatedSnippets": translated,
+            "translatedEvidenceCount": len(translated),
+            "detail": f"共 {len(batches)} 批；原始 evidenceId 与视频定位保持不变",
+        }
 
     def _extract_with_model(
         self,
@@ -733,13 +815,8 @@ class KnowledgePointExtractor:
         curator_context: dict[str, Any] | None = None,
         generation_mode: str = "STANDARD",
     ) -> ExtractionResult:
-        """逐卡收集可修复诊断，只发布全部通过门禁且结构覆盖完整的结果。"""
+        """逐卡标注质量结果；失败候选也交给用户决定保留或重新生成。"""
         summary = normalize_generated_summary(payload.get("summary"))
-        if summary is None:
-            raise ReviewExtractionError(
-                f"{self.active_model_name} 未生成有效的资料总结",
-                diagnostics=["资料总结为空、过短、包含检索产物或仍是噪声，请重新生成 2-5 句资料级总结"],
-            )
         evidence_by_id = {item.evidenceId: item for item in evidences}
         question_candidates = (
             extract_source_question_candidates(evidences)
@@ -756,6 +833,9 @@ class KnowledgePointExtractor:
         }
         covered_curated_units: set[str] = set()
         diagnostics: list[str] = []
+        group_diagnostics: list[str] = []
+        if summary is None:
+            group_diagnostics.append("资料总结为空、过短、包含检索产物或仍是噪声")
         raw_cards = payload.get("cards")
         if not isinstance(raw_cards, list):
             raise ReviewExtractionError(
@@ -764,13 +844,15 @@ class KnowledgePointExtractor:
             )
         for card_index, raw in enumerate(raw_cards, start=1):
             label = f"卡片 {card_index}"
+            card_diagnostics: list[str] = []
             if not isinstance(raw, dict):
-                diagnostics.append(f"{label} 不是 JSON 对象")
-                continue
-            answer = normalize_answer_text(raw.get("answer"), 1200)
+                raw = {"question": f"待完善的候选卡片 {card_index}", "answer": str(raw or "")}
+                card_diagnostics.append("模型返回的卡片不是 JSON 对象")
+            answer = normalize_answer_text(raw.get("answer"), 1200) or "模型未生成有效答案，请重新生成此卡片。"
             if not answer:
-                diagnostics.append(f"{label} 的 answer 为空或不是有效文本")
-                continue
+                card_diagnostics.append("answer 为空或不是有效文本")
+            elif answer == "模型未生成有效答案，请重新生成此卡片。":
+                card_diagnostics.append("answer 为空或不是有效文本")
             raw_evidence_ids = raw.get("evidenceIds")
             evidence_ids = list(
                 dict.fromkeys(
@@ -780,65 +862,61 @@ class KnowledgePointExtractor:
                 )
             )
             if not evidence_ids:
-                diagnostics.append(f"{label} 必须按逐论断支撑引用至少 1 个 evidenceId")
-                continue
+                card_diagnostics.append("必须按逐论断支撑引用至少 1 个 evidenceId")
             unknown_ids = [str(evidence_id) for evidence_id in evidence_ids if evidence_id not in evidence_by_id]
             if unknown_ids:
-                diagnostics.append(f"{label} 引用了不存在的 evidenceId：{'、'.join(unknown_ids[:4])}")
-                continue
+                card_diagnostics.append(f"引用了不存在的 evidenceId：{'、'.join(unknown_ids[:4])}")
             refs = tuple(
                 evidence_by_id[evidence_id]
                 for evidence_id in evidence_ids
                 if evidence_id in evidence_by_id
             )
             if not refs:
-                diagnostics.append(f"{label} 没有可用 evidence 引用")
-                continue
+                card_diagnostics.append("没有可用 evidence 引用")
             knowledge_unit_ids: list[str] = []
             if curated_by_id:
                 raw_knowledge_unit_ids = raw.get("knowledgeUnitIds")
                 if raw_knowledge_unit_ids is not None and not isinstance(raw_knowledge_unit_ids, list):
-                    diagnostics.append(f"{label} 的 knowledgeUnitIds 必须是数组")
-                    continue
+                    card_diagnostics.append("knowledgeUnitIds 必须是数组")
+                knowledge_unit_items = raw_knowledge_unit_ids if isinstance(raw_knowledge_unit_ids, list) else []
                 knowledge_unit_ids = list(
-                    dict.fromkeys(str(item) for item in (raw_knowledge_unit_ids or []) if str(item).strip())
+                    dict.fromkeys(str(item) for item in knowledge_unit_items if str(item).strip())
                 )
                 unknown_unit_ids = [item for item in knowledge_unit_ids if item not in curated_by_id]
                 if unknown_unit_ids:
-                    diagnostics.append(
-                        f"{label} 引用了不存在的 LangExtract 候选：{'、'.join(unknown_unit_ids[:6])}"
-                    )
-                    continue
+                    card_diagnostics.append(f"引用了不存在的 LangExtract 候选：{'、'.join(unknown_unit_ids[:6])}")
                 referenced_evidence_ids = {item.evidenceId for item in refs}
                 mismatched_unit_ids = [
                     unit_id
                     for unit_id in knowledge_unit_ids
+                    if unit_id in curated_by_id
                     if not referenced_evidence_ids.intersection(
                         str(item) for item in curated_by_id[unit_id].get("evidenceIds") or []
                     )
                 ]
                 if mismatched_unit_ids:
-                    diagnostics.append(
-                        f"{label} 的 LangExtract 候选与 evidenceIds 不一致：{'、'.join(mismatched_unit_ids[:6])}"
+                    card_diagnostics.append(
+                        f"LangExtract 候选与 evidenceIds 不一致：{'、'.join(mismatched_unit_ids[:6])}"
                     )
-                    continue
             if is_noise_fragment(answer) or not answer_is_grounded(
                 answer,
                 refs,
                 relaxed=normalize_generation_mode(generation_mode) == "RELAXED",
             ):
-                diagnostics.append(f"{label} 的 answer 含噪声或未通过逐论断 evidence 忠实度校验")
-                continue
-            question = compact_text(raw.get("question"), 180)
+                card_diagnostics.append("answer 含噪声或未通过逐论断 evidence 忠实度校验")
+            question = compact_text(raw.get("question"), 180) or f"待完善的候选卡片 {card_index}"
             hint = compact_text(raw.get("hint"), 180)
             if not question or not is_high_quality_review_question(question):
-                diagnostics.append(f"{label} 的 question 不是主题明确、自包含的疑问句或主动回忆指令")
-                continue
-            source_questions_for_card = resolve_card_source_questions(
-                raw,
-                refs,
-                question_candidates,
-                review_question=question,
+                card_diagnostics.append("question 不是主题明确、自包含的疑问句或主动回忆指令")
+            source_questions_for_card = (
+                resolve_card_source_questions(
+                    raw,
+                    refs,
+                    question_candidates,
+                    review_question=question,
+                )
+                if refs
+                else []
             )
             raw_source_question = compact_text(raw.get("sourceQuestion"), 180)
             if raw_source_question and all(
@@ -851,28 +929,34 @@ class KnowledgePointExtractor:
                     card_index,
                 )
             if not hint or not is_high_quality_review_hint(hint):
-                diagnostics.append(f"{label} 的 hint 为空、过于泛化或直接包含无效占位内容")
-                continue
+                card_diagnostics.append("hint 为空、过于泛化或直接包含无效占位内容")
             if question_reveals_answer_structure(question):
-                diagnostics.append(f"{label} 的 question 包含答案子项或多个面试意图，应把回忆方向移入 hint")
-                continue
-            section = clean_section_name(refs[0].sectionName, material.title)
+                card_diagnostics.append("question 包含答案子项或多个面试意图，应把回忆方向移入 hint")
             question_key = normalized_sentence(question)
             if not question_key or question_key in seen_questions:
-                diagnostics.append(f"{label} 与其他卡片问题重复或无法形成稳定问题标识")
-                continue
+                card_diagnostics.append("与其他卡片问题重复或无法形成稳定问题标识")
             seen_questions.add(question_key)
             covered_source_questions.update(
                 canonical_source_question_key(item) for item in source_questions_for_card
             )
-            covered_curated_units.update(knowledge_unit_ids)
+            if not any("LangExtract" in item for item in card_diagnostics):
+                covered_curated_units.update(knowledge_unit_ids)
+            quality_feedback = tuple(f"{label}：{item}" for item in unique_feedback(card_diagnostics))
+            diagnostics.extend(quality_feedback)
+            source_key = (
+                stable_source_key(clean_section_name(refs[0].sectionName, material.title), refs, answer)
+                if refs and not card_diagnostics
+                else pending_candidate_source_key(material.material_id, card_index, question, answer)
+            )
             points.append(
                 KnowledgePoint(
-                    source_key=stable_source_key(section, refs, answer),
+                    source_key=source_key,
                     question=question,
                     answer=answer,
                     hint=hint,
                     evidence_refs=refs,
+                    quality_status="NEEDS_REVIEW" if card_diagnostics else "PASSED",
+                    quality_feedback=quality_feedback,
                 )
             )
 
@@ -889,19 +973,19 @@ class KnowledgePointExtractor:
         )
         if missing_structured:
             if minimum_structured_count < len(expected_structured) and covered_structured_count >= minimum_structured_count:
-                diagnostics.append(
+                group_diagnostics.append(
                     "结构化原始问题未完全覆盖，但已按口语资料门槛通过："
                     f"规范化后应覆盖 {len(expected_structured)} 个，已覆盖 {covered_structured_count} 个，"
                     f"至少需要 {minimum_structured_count} 个；缺少：{'；'.join(missing_structured[:12])}"
                 )
             elif minimum_structured_count < len(expected_structured):
-                diagnostics.append(
+                group_diagnostics.append(
                     "结构化原始问题覆盖不足（口语资料门槛仍未达到）："
                     f"规范化后应覆盖 {len(expected_structured)} 个，已覆盖 {covered_structured_count} 个，"
                     f"至少需要 {minimum_structured_count} 个；缺少：{'；'.join(missing_structured[:12])}"
                 )
             else:
-                diagnostics.append(
+                group_diagnostics.append(
                     "结构化原始问题覆盖不足："
                     f"应覆盖 {len(expected_structured)} 个，已覆盖 {covered_structured_count} 个；"
                     f"缺少：{'；'.join(missing_structured[:12])}"
@@ -917,44 +1001,59 @@ class KnowledgePointExtractor:
             ]
             covered_curated_count = len(curated_by_id) - len(missing_curated_ids)
             threshold_label = "宽松门禁" if normalize_generation_mode(generation_mode) == "RELAXED" else "标准门禁"
-            diagnostics.append(
+            group_diagnostics.append(
                 f"LangExtract 候选知识覆盖不足（{threshold_label}最低线 {minimum_curated_count}/{len(curated_by_id)}）："
                 f"应覆盖 {len(curated_by_id)} 个，已覆盖 {covered_curated_count} 个；"
                 f"缺少：{'；'.join(missing_curated)}"
             )
         if not points:
+            diagnostics.extend(group_diagnostics)
             if not diagnostics:
-                diagnostics.append("cards 为空，没有生成任何可发布的复习卡片")
+                diagnostics.append("cards 为空，没有生成任何可供用户判断的复习卡片")
             raise ReviewExtractionError(
-            f"{self.active_model_name} 生成的卡片未通过问题完整性与 evidence 质量门禁",
+                (
+                    f"{self.active_model_name} 未生成有效的资料总结和可供用户判断的复习卡片"
+                    if summary is None
+                    else f"{self.active_model_name} 没有返回可供用户判断的复习卡片"
+                ),
                 diagnostics=diagnostics[:80],
             )
-        if missing_structured and covered_structured_count < minimum_structured_count:
-            raise ReviewExtractionError(
-            f"{self.active_model_name} 生成的卡片未完整覆盖资料已有的问题清单",
-                diagnostics=diagnostics[:80],
-            )
-        if len(curated_by_id) - len(missing_curated_ids) < minimum_curated_count:
-            raise ReviewExtractionError(
-            f"{self.active_model_name} 生成的卡片未完整覆盖 LangExtract 候选知识单元",
-                diagnostics=diagnostics[:80],
-            )
+        requires_group_review = bool(group_diagnostics) and (
+            summary is None
+            or (missing_structured and covered_structured_count < minimum_structured_count)
+            or len(curated_by_id) - len(missing_curated_ids) < minimum_curated_count
+        )
+        if requires_group_review:
+            points = [
+                replace(
+                    point,
+                    quality_status="NEEDS_REVIEW",
+                    quality_feedback=tuple(unique_feedback([*point.quality_feedback, *group_diagnostics]))[:80],
+                )
+                for point in points
+            ]
+        diagnostics = unique_feedback([*diagnostics, *group_diagnostics])
+        needs_manual_review = any(point.quality_status == "NEEDS_REVIEW" for point in points)
         if diagnostics:
             logger.info(
-                "复习卡片采用部分成功结果：material_id=%s accepted=%s discarded=%s",
+                "复习卡片采用逐卡质量结果：material_id=%s passed=%s pending=%s",
                 material.material_id,
-                len(points),
-                len(diagnostics),
+                sum(point.quality_status == "PASSED" for point in points),
+                sum(point.quality_status == "NEEDS_REVIEW" for point in points),
             )
         return ExtractionResult(
             True,
             None,
-            f"{self.active_model_name} 已生成复习内容",
-            # 通过逐卡 evidence 门禁的结果全部发布，不再按历史 8/32 张规则截断。
+            (
+                f"{self.active_model_name} 已生成复习内容，部分卡片等待用户决定"
+                if needs_manual_review
+                else f"{self.active_model_name} 已生成复习内容"
+            ),
             tuple(points),
             f"model:{REVIEW_CARD_PROMPT_VERSION}",
             summary,
             quality_feedback=tuple(diagnostics[:80]),
+            needs_manual_review=needs_manual_review,
         )
 
 
@@ -1014,6 +1113,91 @@ def minimum_curated_knowledge_coverage(
     return min(expected_count, max(1, ceil(expected_count * ratio)))
 
 
+VIDEO_DOCUMENT_TYPES = {"mp4", "mov", "avi", "mkv", "webm", "video"}
+
+
+def foreign_video_needs_translation(
+    material: LearningMaterialContext,
+    evidences: list[Evidence],
+) -> bool:
+    """用保守字符分布识别非中文授课视频，避免中文代码课被误判。"""
+    if material.document_type.strip().lower() not in VIDEO_DOCUMENT_TYPES:
+        return False
+    sample = " ".join(item.snippet for item in evidences)[:20000]
+    chinese_count = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    latin_count = len(re.findall(r"[A-Za-z]", sample))
+    kana_hangul_count = len(re.findall(r"[\u3040-\u30ff\uac00-\ud7af]", sample))
+    other_letters = sum(
+        1
+        for char in sample
+        if unicodedata.category(char).startswith("L")
+        and not ("\u4e00" <= char <= "\u9fff")
+        and not char.isascii()
+        and not ("\u3040" <= char <= "\u30ff")
+        and not ("\uac00" <= char <= "\ud7af")
+    )
+    language_characters = chinese_count + latin_count + kana_hangul_count + other_letters
+    if language_characters < 80:
+        return False
+    if kana_hangul_count + other_letters >= 20:
+        return True
+    return latin_count >= 50 and chinese_count / max(1, chinese_count + latin_count) < 0.30
+
+
+def split_translation_evidence_batches(
+    evidences: list[Evidence],
+    *,
+    max_items: int = 16,
+    max_characters: int = 9000,
+) -> list[list[Evidence]]:
+    """按原始顺序构造有界翻译批次，避免长视频一次请求超出上下文。"""
+    batches: list[list[Evidence]] = []
+    current: list[Evidence] = []
+    current_characters = 0
+    for evidence in evidences:
+        length = len(evidence.snippet or "")
+        if current and (len(current) >= max_items or current_characters + length > max_characters):
+            batches.append(current)
+            current = []
+            current_characters = 0
+        current.append(evidence)
+        current_characters += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def translated_review_evidences(
+    evidences: list[Evidence],
+    context: dict[str, Any] | None,
+) -> list[Evidence]:
+    """从图上下文读取中文工作副本，未翻译条目继续使用原文。"""
+    raw_context = dict(context or {})
+    translation = raw_context.get("translation") if isinstance(raw_context.get("translation"), dict) else raw_context
+    snippets = translation.get("translatedSnippets") if isinstance(translation, dict) else None
+    if not isinstance(snippets, dict) or not snippets:
+        return evidences
+    return [
+        item.model_copy(update={"snippet": str(snippets.get(item.evidenceId) or item.snippet)})
+        for item in evidences
+    ]
+
+
+def restore_original_review_evidences(result: ExtractionResult, evidences: list[Evidence]) -> ExtractionResult:
+    """质量校验使用中文工作副本，持久化时恢复原始视频证据与定位。"""
+    original_by_id = {item.evidenceId: item for item in evidences}
+    return replace(
+        result,
+        knowledge_points=tuple(
+            replace(
+                point,
+                evidence_refs=tuple(original_by_id.get(item.evidenceId, item) for item in point.evidence_refs),
+            )
+            for point in result.knowledge_points
+        ),
+    )
+
+
 def split_review_evidence_segments(
     evidences: list[Evidence],
     *,
@@ -1045,13 +1229,18 @@ def split_review_evidence_segments(
 def deduplicate_segmented_points(points: list[KnowledgePoint]) -> list[KnowledgePoint]:
     """跨分段按稳定问题键和来源键去重，保留首次通过门禁的完整卡片。"""
     result: list[KnowledgePoint] = []
-    seen: set[str] = set()
+    positions: dict[str, int] = {}
     for point in points:
         key = normalized_sentence(point.question) or point.source_key
-        if not key or key in seen:
+        if not key:
             continue
-        seen.add(key)
-        result.append(point)
+        existing_position = positions.get(key)
+        if existing_position is None:
+            positions[key] = len(result)
+            result.append(point)
+            continue
+        if result[existing_position].quality_status == "NEEDS_REVIEW" and point.quality_status == "PASSED":
+            result[existing_position] = point
     return result
 
 
@@ -1079,31 +1268,28 @@ def read_bool_environment(name: str, default: bool) -> bool:
 
 
 def review_llm_api_key() -> str:
-    """读取本机复习中转密钥，不借用 DeepSeek 降级密钥。"""
-    return read_process_or_windows_user_environment("REVIEW_LLM_API_KEY")
+    """从 GPT/DeepSeek 集中配置读取复习模型密钥。"""
+    return load_gpt_deepseek_settings().api_key
 
 
 def review_llm_model() -> str:
-    """读取复习模型名称，默认使用本机中转提供的模型。"""
-    return (os.getenv("REVIEW_LLM_MODEL") or REVIEW_LLM_MODEL).strip() or REVIEW_LLM_MODEL
+    """从 GPT/DeepSeek 集中配置读取首选模型。"""
+    return load_gpt_deepseek_settings().model
 
 
 def review_llm_reasoning_effort() -> str:
-    """读取复习模型思考强度，默认固定为最高档。"""
-    return (
-        (os.getenv("REVIEW_LLM_REASONING_EFFORT") or REVIEW_LLM_REASONING_EFFORT).strip()
-        or REVIEW_LLM_REASONING_EFFORT
-    )
+    """从 GPT/DeepSeek 集中配置读取思考强度。"""
+    return load_gpt_deepseek_settings().reasoning_effort
 
 
 def review_llm_base_url() -> str:
-    """读取复习模型 OpenAI-compatible 中转地址。"""
-    return (os.getenv("REVIEW_LLM_BASE_URL") or REVIEW_LLM_BASE_URL).strip().rstrip("/")
+    """从 GPT/DeepSeek 集中配置读取 OpenAI-compatible 地址。"""
+    return load_gpt_deepseek_settings().base_url
 
 
 def review_llm_thinking_enabled() -> bool:
     """读取是否发送供应商兼容的 thinking 开关。"""
-    return read_bool_environment("REVIEW_LLM_THINKING_ENABLED", REVIEW_LLM_THINKING_ENABLED)
+    return load_gpt_deepseek_settings().thinking_enabled
 
 
 def review_llm_primary_endpoint() -> ReviewLlmEndpoint:
@@ -1121,17 +1307,27 @@ def review_llm_deepseek_fallback_endpoint(
     primary: ReviewLlmEndpoint,
 ) -> ReviewLlmEndpoint | None:
     """本机中转异常时返回可直连的 DeepSeek 降级端点，未配置密钥时不降级。"""
-    if not read_bool_environment("REVIEW_LLM_FALLBACK_ENABLED", True):
+    if not read_bool_environment(
+        "GPT_DEEPSEEK_FALLBACK_ENABLED",
+        read_bool_environment("REVIEW_LLM_FALLBACK_ENABLED", True),
+    ):
         return None
     api_key = (
-        read_process_or_windows_user_environment("REVIEW_LLM_FALLBACK_API_KEY")
+        read_process_or_windows_user_environment("GPT_DEEPSEEK_FALLBACK_API_KEY")
+        or read_process_or_windows_user_environment("REVIEW_LLM_FALLBACK_API_KEY")
         or read_process_or_windows_user_environment("DEEPSEEK_API_KEY")
     )
     if not api_key:
         return None
-    model = (os.getenv("REVIEW_LLM_FALLBACK_MODEL") or REVIEW_LLM_FALLBACK_MODEL).strip()
+    model = (
+        os.getenv("GPT_DEEPSEEK_FALLBACK_MODEL")
+        or os.getenv("REVIEW_LLM_FALLBACK_MODEL")
+        or REVIEW_LLM_FALLBACK_MODEL
+    ).strip()
     base_url = (
-        os.getenv("REVIEW_LLM_FALLBACK_BASE_URL") or REVIEW_LLM_FALLBACK_BASE_URL
+        os.getenv("GPT_DEEPSEEK_FALLBACK_BASE_URL")
+        or os.getenv("REVIEW_LLM_FALLBACK_BASE_URL")
+        or REVIEW_LLM_FALLBACK_BASE_URL
     ).strip().rstrip("/")
     if not model or not base_url or (primary.model == model and primary.base_url == base_url):
         return None
@@ -2054,6 +2250,22 @@ def stable_source_key(
     serialized = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:32]
     return f"knowledge-{digest}"
+
+
+def pending_candidate_source_key(material_id: int, card_index: int, question: str, answer: str) -> str:
+    """为未通过门禁的模型候选生成稳定且互不覆盖的身份键。"""
+    identity = json.dumps(
+        {
+            "materialId": material_id,
+            "cardIndex": card_index,
+            "question": normalized_sentence(question),
+            "answer": normalized_sentence(answer),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"candidate-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32]}"
 
 
 def compact_text(value: object, maximum_length: int) -> str | None:
