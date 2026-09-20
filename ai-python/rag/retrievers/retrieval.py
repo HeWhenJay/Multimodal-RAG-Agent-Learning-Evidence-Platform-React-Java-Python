@@ -22,6 +22,7 @@ from rag.core.metadata_filters import (
     format_metadata_filter_plan,
     matches_metadata_filter,
 )
+from rag.observability.langfuse_tracing import observe_query, record_retrieval_stage, summarize_value
 from rag.observability.model_logging import log_model_call
 from rag.observability.process_logger import logged_rag_method, process_event
 from rag.observability.progress import RagProgressReporter
@@ -460,6 +461,7 @@ class InMemoryRagStore:
             progressEvents=progress_reporter.events if progress_reporter else [],
         )
 
+    @observe_query
     @logged_rag_method("query.pipeline", "memory_query", "内存模式执行 RAG 检索问答")
     def query(self, request: QueryRequest, progress_reporter: RagProgressReporter | None = None) -> QueryResponse:
         """执行 RAG 查询；任务接口可注入 reporter 实时读取阶段事件。"""
@@ -467,6 +469,13 @@ class InMemoryRagStore:
         progress_reporter.emit("query.expand", "正在生成 Multi-Query 查询变体", current_step=1, total_steps=8, percent=8)
         query_expansion = expand_queries_with_diagnostics(request.question)
         expanded_queries = query_expansion.queries
+        # 阶段 1：Multi-Query 改写 —— 记录改写前后的 query，用于判断"是不是改乱了"。
+        record_retrieval_stage(
+            "query-expand",
+            input_data={"original_query": request.question},
+            output_data={"expanded_queries": expanded_queries},
+            metadata={"provider": getattr(query_expansion, "provider", None), "count": len(expanded_queries)},
+        )
         progress_reporter.emit(
             "query.expand",
             f"Multi-Query 已生成 {len(expanded_queries)} 个查询变体，生成方式：{query_expansion.provider}",
@@ -492,6 +501,15 @@ class InMemoryRagStore:
             total_steps=8,
             percent=24,
             detail=format_metadata_filter_plan(filter_plan, total_count=len(scoped_chunks), filtered_count=len(filtered_chunks)),
+        )
+        # 阶段 2：元数据过滤 —— 记录过滤前后数量，用于判断"是不是被过滤条件筛掉了"。
+        record_retrieval_stage(
+            "query-filter",
+            input_data={"metadata_filter": request.metadataFilter},
+            output_data={
+                "scoped_chunk_count": len(scoped_chunks),
+                "filtered_chunk_count": len(filtered_chunks),
+            },
         )
         ranked_runs: list[RankedRetrievalRun] = []
         diagnostics: dict[str, Any] = {
@@ -537,6 +555,27 @@ class InMemoryRagStore:
             )
 
         progress_reporter.emit("query.fusion", "正在执行可配置的确定性 RRF/RAG-Fusion 融合排序", current_step=5, total_steps=8, percent=62)
+        # 阶段 3：召回 —— 分别记录 BM25 与向量两路召回结果。
+        # 这是判断"是不是压根没召回"的直接证据：若正确文档不在任一 run 里，
+        # 说明问题在上游（切块/embedding/改写），而不是融合或重排。
+        record_retrieval_stage(
+            "retrieval-runs",
+            input_data={"expanded_query_count": len(expanded_queries), "candidate_budget": candidate_budget},
+            output_data={
+                "runs": [
+                    {
+                        "run_index": run.query_index,
+                        "source": run.retrieval_source,
+                        "hit_count": len(run.hits),
+                        "top_hits": [
+                            {"chunk_id": chunk_id, "score": score}
+                            for chunk_id, score in run.hits[:10]
+                        ],
+                    }
+                    for run in ranked_runs
+                ]
+            },
+        )
         fusion_result = fuse_ranked_runs(ranked_runs)
         diagnostics.update(fusion_result.diagnostics())
         diagnostics["candidateBudget"] = candidate_budget
@@ -569,6 +608,19 @@ class InMemoryRagStore:
             percent=70,
             detail=format_evidence_titles(candidate_evidences),
         )
+        # 阶段 4：融合 —— 记录融合后的候选与分数。
+        record_retrieval_stage(
+            "fusion",
+            input_data={"run_count": len(ranked_runs)},
+            output_data={
+                "strategy": fusion_result.config.strategy,
+                "candidates": [
+                    {"evidence_id": item.evidenceId, "score": item.score}
+                    for item in candidate_evidences[:20]
+                ],
+                "candidate_count": len(candidate_evidences),
+            },
+        )
         rerank_model = os.getenv("RAG_RERANK_MODEL") or "qwen3-rerank"
         progress_reporter.emit(
             "query.rerank",
@@ -578,10 +630,45 @@ class InMemoryRagStore:
             percent=78,
             detail=f"目前在使用 {rerank_model} 模型完成候选 evidence 重排事件",
         )
+        # 归因关键：记录【重排前】的候选与排名，用于和重排后对比。
+        # 只有同时留下前后两份排名，才能判断某条证据是"没召回"还是"被重排挤掉"。
+        rank_before = [
+            {
+                "evidence_id": item.evidenceId,
+                "score": item.score,
+                "rank": index + 1,
+            }
+            for index, item in enumerate(candidate_evidences)
+        ]
         reranked = rerank_evidences(request.question, candidate_evidences, candidate_budget)
         diagnostics.update(reranked.diagnostics())
         diversified = dedupe_evidences_for_context(request.question, reranked.evidences, request.topK)
         diagnostics.update(diversified.diagnostics())
+        # 记录【重排后】的排名，并标出被淘汰的候选。
+        rank_after = [
+            {
+                "evidence_id": item.evidenceId,
+                "score": item.score,
+                "rank": index + 1,
+            }
+            for index, item in enumerate(diversified.evidences)
+        ]
+        kept_ids = {item["evidence_id"] for item in rank_after}
+        record_retrieval_stage(
+            "rerank",
+            input_data={"candidates": len(candidate_evidences), "top_k": request.topK},
+            output_data={
+                "rank_before": rank_before,
+                "rank_after": rank_after,
+                "kept_ids": sorted(kept_ids),
+                "dropped_ids": [
+                    item["evidence_id"]
+                    for item in rank_before
+                    if item["evidence_id"] not in kept_ids
+                ],
+            },
+            metadata={"reranker": rerank_model},
+        )
         progress_reporter.emit(
             "query.rerank",
             f"重排完成：输入 {len(candidate_evidences)} 条，保留 {len(diversified.evidences)} 条最终 evidence",
@@ -604,6 +691,19 @@ class InMemoryRagStore:
             for item in diversified.evidences
             if item.evidenceId in supporting_evidence_ids
         ]
+        # 阶段 5：回答准入 —— 记录拒答判定与支持证据。
+        # 拒答是"检索没召回"的一种表现：证据不足时系统主动不答，避免幻觉。
+        record_retrieval_stage(
+            "answer-guard",
+            input_data={"candidate_count": len(diversified.evidences)},
+            output_data={
+                "answer_status": guard.answerStatus,
+                "refusal_reason": guard.refusalReason,
+                "confidence": guard.confidence,
+                "supporting_evidence_ids": guard.supportingEvidenceIds,
+                "thresholds": summarize_value(guard.thresholds, 200),
+            },
+        )
         progress_reporter.emit(
             "query.guard",
             guard.message if guard.answerStatus == "ANSWERED" else f"回答准入拒答：{guard.refusalReason}，可回答分 {guard.confidence:.4f}",
@@ -652,6 +752,22 @@ class InMemoryRagStore:
         )
         generated = generate_grounded_answer(request.question, supporting_evidences)
         diagnostics.update(generated.diagnostics())
+        # 阶段 6：生成 —— 记录模型、问题、最终喂进去的证据 id 与回答。
+        # 【归因关键】把"喂进去的证据"和"回答"放在一起，
+        # 若回答里出现证据中没有的内容，即可判定为生成阶段幻觉。
+        record_retrieval_stage(
+            "generate-answer",
+            input_data={
+                "question": request.question,
+                "evidence_ids": guard.supportingEvidenceIds,
+                "evidence_count": len(supporting_evidences),
+            },
+            output_data={
+                "answer": summarize_value(generated.answer, 1200),
+                "answer_model": generated.diagnostics().get("answerModel") or answer_model,
+            },
+            metadata={"model": answer_model},
+        )
         progress_reporter.emit(
             "query.answer",
             "RAG 检索问答完成",

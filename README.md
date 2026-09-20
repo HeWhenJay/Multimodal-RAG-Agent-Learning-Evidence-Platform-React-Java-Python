@@ -208,6 +208,63 @@ flowchart TB
 
 RAG 检索设计采用 Multi-Query 扩展召回范围，查询变体先通过一次批量 embedding 生成全部向量，再以默认 8、硬上限 10 的有界线程池并发查询 pgvector；结果按原查询下标复位后执行 RRF 融合。这样既减少串行网络等待，也保留关键词精确匹配、语义召回和可解释检索诊断。
 
+## LLM 可观测性（Langfuse）
+
+RAG 查询链路接入 Langfuse，把一次查询变成可归因的树状 Trace。与既有的 `rag/observability/process_logger.py` 互补而非替代：后者面向人读的过程日志与控制面板，本模块面向 LLM 原生的观测与归因。
+
+### 埋点阶段
+
+一次 `InMemoryRagStore.query()` 产生 8 个 Observation：
+
+| 阶段 | 记录的归因字段 | 回答的问题 |
+| --- | --- | --- |
+| `query-expand` | original_query、expanded_queries | 改写有没有改乱 |
+| `query-filter` | scoped_chunk_count、filtered_chunk_count | 是不是被元数据过滤筛掉 |
+| `retrieval-runs` | 每路召回的 source、hit_count、top_hits 分数 | 是不是压根没召回 |
+| `fusion` | strategy、candidates | 融合是否正常 |
+| `rerank` | **rank_before、rank_after、kept_ids、dropped_ids** | 是不是被重排挤掉 |
+| `answer-guard` | answer_status、refusal_reason、confidence | 是拒答还是回答 |
+| `generate-answer` | question、evidence_ids、answer | 是不是生成跑偏 |
+| `rag-query`（根） | 汇总：answer、evidence、confidence | 总览 |
+
+其中 `rerank` 的前后排名对比是归因关键：正确证据若在候选里但排名下滑，结论是修重排；若压根不在候选里，结论是修召回。这两种情况修法完全相反，只看最终答案无法区分。
+
+### 自动打分
+
+每次查询结束自动写入 4 个 score，使可疑请求可被批量检索，而不依赖人事后翻找：
+
+| score | 类型 | 含义 |
+| --- | --- | --- |
+| `answer_status` | CATEGORICAL | ANSWERED / REFUSED |
+| `confidence` | NUMERIC | 准入置信度，低分即可疑 |
+| `refusal` | BOOLEAN | 是否拒答 |
+| `weak_evidence` | BOOLEAN | 最高分证据低于阈值 |
+
+### 设计原则
+
+- **非侵入**：装饰器包装 `query()`，业务逻辑零改动
+- **默认关闭**：未配置 `LANGFUSE_PUBLIC_KEY` 时所有埋点为空操作
+- **失败不阻塞**：观测是旁路，异常只记日志，不影响业务返回
+- **分层采样**：指标类全量记录，完整 payload 按需裁剪
+
+### 启用方式
+
+```bash
+# 凭证文件为 dotenv 风格，含 PUBLIC_KEY / SECRET_KEY / HOST
+export LANGFUSE_KEY_FILE=/path/to/langfuse-key.env
+```
+
+未设置该变量或凭证缺失时自动跳过埋点。SDK 读取 `LANGFUSE_HOST`。
+
+### 相关文件
+
+| 文件 | 用途 |
+| --- | --- |
+| `ai-python/rag/observability/langfuse_tracing.py` | 接入模块：埋点、打分、打标、批量检索 |
+| `ai-python/verify_langfuse_tracing.py` | 端到端验证真实 RAG 链路 |
+| `ai-python/ops_find_bad_requests.py` | 运维：在大量请求中筛出可疑请求 |
+| `ai-python/drill_failure_attribution.py` | 演练：制造三类失败并区分根因 |
+
 ## 复习生成、文件夹与 FSRS 闭环
 
 RAG 索引进入 `READY` 或 `PARTIAL` 后只进入学习模块，不自动创建复习资料、卡片或 FSRS 状态。学习工作台从 canonical evidence 整理摘要、只读原始文字、独立纠正文和视频时间定位；用户选择知识点、检查无副作用的卡片草稿并明确确认后，内容才会进入现有复习表。已有复习资料的主动补漏、改写和重新生成仍可进入耐久复习 worker，服务重启后继续恢复。
